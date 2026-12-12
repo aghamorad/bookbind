@@ -196,20 +196,19 @@ def install_self_update():
 
         sums_url = info.get("checksumsUrl")
         if sums_url:
-            try:
-                sreq = urllib.request.Request(sums_url, headers={"User-Agent": f"Bookbind/{version()}"})
-                with urllib.request.urlopen(sreq, timeout=20, context=ctx) as sresp:
-                    expected = parse_sha256sums(sresp.read().decode("utf-8", "replace"), asset_name)
-                if expected:
-                    h = hashlib.sha256()
-                    with open(zip_path, "rb") as fh:
-                        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                            h.update(chunk)
-                    if h.hexdigest().lower() != expected.lower():
-                        shutil.rmtree(stage_dir, ignore_errors=True)
-                        return False, False, "Downloaded update failed SHA-256 verification and was discarded.", info.get("releaseUrl")
-            except Exception:
-                pass
+            sreq = urllib.request.Request(sums_url, headers={"User-Agent": f"Bookbind/{version()}"})
+            with urllib.request.urlopen(sreq, timeout=20, context=ctx) as sresp:
+                expected = parse_sha256sums(sresp.read().decode("utf-8", "replace"), asset_name)
+            if not expected:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+                return False, False, "Could not verify SHA-256 checksum from release; update aborted safely.", info.get("releaseUrl")
+            h = hashlib.sha256()
+            with open(zip_path, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                    h.update(chunk)
+            if h.hexdigest().lower() != expected.lower():
+                shutil.rmtree(stage_dir, ignore_errors=True)
+                return False, False, "Downloaded update failed SHA-256 verification and was discarded.", info.get("releaseUrl")
 
         res = subprocess.run(["/usr/bin/ditto", "-x", "-k", zip_path, extract_dir], capture_output=True, text=True, timeout=90)
         if res.returncode != 0:
@@ -1141,7 +1140,25 @@ class Handler(BaseHTTPRequestHandler):
 
         return self._send(404, {"error": "not found"})
 
+    def _is_trusted_post(self):
+        host = (self.headers.get("Host") or "").split(":")[0].lower()
+        if host not in ("127.0.0.1", "localhost", "[::1]", ""):
+            return False
+        if (self.headers.get("Sec-Fetch-Site") or "").lower() == "cross-site":
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and origin != "null":
+            try:
+                ohost = (urllib.parse.urlparse(origin).hostname or "").lower()
+                if ohost not in ("127.0.0.1", "localhost", "::1"):
+                    return False
+            except Exception:
+                return False
+        return True
+
     def do_POST(self):
+        if not self._is_trusted_post():
+            return self._send(403, {"error": "cross-site request blocked"})
         u = urllib.parse.urlparse(self.path)
         n = int(self.headers.get("Content-Length") or 0)
         try:
