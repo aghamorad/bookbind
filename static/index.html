@@ -1010,38 +1010,79 @@ document.addEventListener('DOMContentLoaded', () => {
   if (f) { setFolder(f); scan(); }
 });
 
+async function runInAppUpdate(latestVer, fallbackUrl) {
+  const bar = $('updatebar');
+  const msg = $('updatemsg');
+  const btn = $('updatebtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Updating…'; }
+  if (msg) msg.textContent = `Downloading and verifying Bookbind v${latestVer}… Bookbind will reopen automatically.`;
+  try {
+    const res = await fetch('/api/update/install', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: '{}'
+    });
+    const data = await res.json();
+    if (data.ok && data.restarting) {
+      if (msg) msg.textContent = data.message || 'Update ready. Reopening Bookbind…';
+      return;
+    }
+    if (msg) msg.textContent = data.message || 'Could not update automatically.';
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Retry Update';
+    }
+    if (data.fallbackUrl && !data.ok) {
+      const link = document.createElement('a');
+      link.href = data.fallbackUrl;
+      link.target = '_blank';
+      link.rel = 'noopener';
+      link.textContent = ' Open release page';
+      link.style.marginLeft = '8px';
+      if (msg && !msg.querySelector('a')) msg.appendChild(link);
+    }
+  } catch (e) {
+    if (msg) msg.textContent = 'Update did not finish right now. Your installed Bookbind was not touched.';
+    if (btn) { btn.disabled = false; btn.textContent = 'Update & Install'; }
+  }
+}
+
 async function checkVersion() {
   const stamp = $('version');
   if (!stamp) return;
-  const mine = await api('/api/version');
-  if (mine.error || !mine.version) return;   // no version of its own: say nothing
-  const releases = `https://github.com/${mine.repo}/releases/latest`;
-  stamp.textContent = 'v' + mine.version;
-  stamp.title = 'Which version this is, and whether a newer one has been cut.';
+  const info = await api('/api/update/check');
+  if (!info || info.error && !info.currentVersion) return;
+  const ver = info.currentVersion || '';
+  if (!ver) return;
+  stamp.textContent = 'v' + ver;
+  stamp.title = 'Click to check for Bookbind updates.';
   stamp.hidden = false;
   stamp.onclick = () => {
-    if (native) ask('openURL', {url: releases});
-    else window.open(releases, '_blank', 'noopener');
+    if (info.updateAvailable) runInAppUpdate(info.latestVersion, info.releaseUrl);
+    else checkVersion();
   };
-  try {
-    const stop = new AbortController();
-    const t = setTimeout(() => stop.abort(), 9000);
-    const res = await fetch(`https://api.github.com/repos/${mine.repo}/releases/latest`,
-                            {signal: stop.signal, cache: 'no-store',
-                             headers: {Accept: 'application/vnd.github+json'}});
-    clearTimeout(t);
-    if (!res.ok) return;
-    const out = ((await res.json()).tag_name || '').replace(/^v/i, '');
-    if (out && newer(out, mine.version)) {
-      stamp.textContent = `v${out} IS OUT`;
-      stamp.classList.add('out');
-      stamp.title = `A newer Bookbind is out — v${out}. You are running v${mine.version}.`;
+  if (info.updateAvailable && info.latestVersion) {
+    stamp.textContent = `Update to v${info.latestVersion}`;
+    stamp.classList.add('out');
+    stamp.title = `Bookbind v${info.latestVersion} is ready. Click to download, verify, and install automatically.`;
+    const bar = $('updatebar');
+    const msg = $('updatemsg');
+    const btn = $('updatebtn');
+    const later = $('updatelater');
+    if (bar && msg && btn) {
+      msg.textContent = `Bookbind v${info.latestVersion} is ready (you are on v${ver}).`;
+      btn.onclick = () => runInAppUpdate(info.latestVersion, info.releaseUrl);
+      if (later) later.onclick = () => { bar.style.display = 'none'; };
+      bar.style.display = 'flex';
     }
-  } catch (e) {
-    /* Offline, throttled, or blocked: the page works the same either way. */
   }
 }
 </script>
+<div id="updatebar" style="display:none;position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:90;background:var(--surface,#fff);color:var(--ink,#111);border:1px solid rgba(128,128,128,.28);border-radius:14px;padding:10px 14px;box-shadow:0 10px 28px rgba(0,0,0,.22);align-items:center;gap:10px;max-width:92vw;font-size:13px;">
+  <span id="updatemsg" style="font-weight:600;"></span>
+  <button id="updatebtn" type="button" style="background:#b94a2c;color:#fff;border:none;border-radius:999px;padding:7px 14px;font-weight:700;cursor:pointer;min-height:36px;">Update &amp; Install</button>
+  <button id="updatelater" type="button" style="background:transparent;color:inherit;border:1px solid rgba(128,128,128,.35);border-radius:999px;padding:7px 12px;cursor:pointer;min-height:36px;">Later</button>
+</div>
 <footer class="credit">
   <span>Made by Morad</span>
   <button id="version" type="button" hidden></button>

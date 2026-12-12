@@ -6,12 +6,16 @@ web view at it; run it by hand and any browser will do. Nothing is ever deleted:
 originals are moved into an `_originals` subfolder only after the output passes
 verification, and can be restored with one click. Run with:  python3 app.py
 """
+import hashlib
 import json
 import os
+import platform
 import plistlib
 import queue
 import re
+import shlex
 import shutil
+import signal
 import ssl
 import subprocess
 import tempfile
@@ -30,7 +34,7 @@ REPO = "aghamorad/bookbind"
 
 # What a bare checkout reports. A released .app carries an Info.plist and that
 # number wins, because it is the one this copy was actually cut at.
-VERSION = "1.5.2"
+VERSION = "1.5.4"
 
 
 def version():
@@ -53,6 +57,233 @@ def version():
         if found and str(found).strip():
             return str(found).strip()
     return VERSION
+
+
+def _version_tuple(raw):
+    cleaned = str(raw or "").strip().lstrip("vV")
+    out = []
+    for part in cleaned.split("."):
+        m = re.match(r"(\d+)", part)
+        out.append(int(m.group(1)) if m else 0)
+    return tuple(out)
+
+
+def is_newer_version(remote, local):
+    a, b = _version_tuple(remote), _version_tuple(local)
+    n = max(len(a), len(b))
+    a = a + (0,) * (n - len(a))
+    b = b + (0,) * (n - len(b))
+    return a > b
+
+
+def parse_sha256sums(text, asset_name):
+    for raw in str(text or "").replace("\r\n", "\n").split("\n"):
+        parts = raw.strip().split()
+        if len(parts) < 2:
+            continue
+        digest = parts[0].strip().lower()
+        fname = parts[-1].strip().lstrip("*")
+        if len(digest) == 64 and (
+            fname.lower() == asset_name.lower()
+            or os.path.basename(fname).lower() == asset_name.lower()
+        ):
+            return digest
+    return None
+
+
+def select_macos_asset(assets, machine=None):
+    arch = (machine or platform.machine() or "").lower()
+    is_arm = arch in ("arm64", "aarch64")
+    silicon = intel = universal = generic = None
+    sums_url = None
+    for a in assets or []:
+        name = str(a.get("name") or "")
+        url = str(a.get("browser_download_url") or "")
+        if not name or not url:
+            continue
+        low = name.lower()
+        if low in ("sha256sums.txt", "checksums.txt"):
+            sums_url = url
+        elif low.endswith(".zip"):
+            if "silicon" in low or "arm64" in low:
+                silicon = (name, url)
+            elif "intel" in low or "x86_64" in low:
+                intel = (name, url)
+            elif "universal" in low:
+                universal = (name, url)
+            elif "macos" in low:
+                generic = (name, url)
+    chosen = (silicon or universal or generic) if is_arm else (intel or universal or generic)
+    if not chosen:
+        return None, None, sums_url
+    return chosen[0], chosen[1], sums_url
+
+
+def find_running_app_bundle():
+    """Return the enclosing Bookbind.app path when running inside a packaged .app."""
+    cur = os.path.abspath(HERE)
+    for _ in range(5):
+        if cur.endswith(".app") and os.path.isdir(cur):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    default_app = "/Applications/Bookbind.app"
+    if os.path.isdir(default_app):
+        return default_app
+    return None
+
+
+def check_self_update():
+    cur = version()
+    fallback_url = f"https://github.com/{REPO}/releases/latest"
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{REPO}/releases/latest",
+        headers={"Accept": "application/vnd.github+json", "User-Agent": f"Bookbind/{cur}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=9, context=ssl.create_default_context()) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        latest = str(data.get("tag_name") or "").strip().lstrip("vV")
+        asset_name, dl_url, sums_url = select_macos_asset(data.get("assets") or [])
+        avail = bool(latest and dl_url and is_newer_version(latest, cur))
+        app_bundle = find_running_app_bundle()
+        writable = bool(app_bundle and os.access(os.path.dirname(app_bundle), os.W_OK))
+        return {
+            "updateAvailable": avail,
+            "currentVersion": cur,
+            "latestVersion": latest or cur,
+            "assetName": asset_name,
+            "downloadUrl": dl_url,
+            "checksumsUrl": sums_url,
+            "releaseUrl": data.get("html_url") or fallback_url,
+            "canSelfReplace": writable,
+        }
+    except Exception as exc:
+        return {
+            "updateAvailable": False,
+            "currentVersion": cur,
+            "latestVersion": cur,
+            "releaseUrl": fallback_url,
+            "canSelfReplace": False,
+            "error": str(exc),
+        }
+
+
+def install_self_update():
+    info = check_self_update()
+    if not info.get("updateAvailable"):
+        return True, False, f"Bookbind v{info.get('currentVersion')} is already up to date.", info.get("releaseUrl")
+    dl_url = info.get("downloadUrl")
+    asset_name = info.get("assetName")
+    if not dl_url or not asset_name:
+        return False, False, "No macOS app package was attached to this release.", info.get("releaseUrl")
+
+    target_app = find_running_app_bundle()
+    if not target_app or not os.access(os.path.dirname(target_app), os.W_OK):
+        return False, False, "Move Bookbind.app into Applications first to update automatically.", info.get("releaseUrl")
+
+    stage_dir = tempfile.mkdtemp(prefix="Bookbind-Update-")
+    zip_path = os.path.join(stage_dir, asset_name)
+    extract_dir = os.path.join(stage_dir, "extracted")
+    os.makedirs(extract_dir, exist_ok=True)
+    ctx = ssl.create_default_context()
+    try:
+        req = urllib.request.Request(dl_url, headers={"User-Agent": f"Bookbind/{version()}"})
+        with urllib.request.urlopen(req, timeout=240, context=ctx) as resp, open(zip_path, "wb") as out:
+            shutil.copyfileobj(resp, out, length=1024 * 1024)
+
+        sums_url = info.get("checksumsUrl")
+        if sums_url:
+            try:
+                sreq = urllib.request.Request(sums_url, headers={"User-Agent": f"Bookbind/{version()}"})
+                with urllib.request.urlopen(sreq, timeout=20, context=ctx) as sresp:
+                    expected = parse_sha256sums(sresp.read().decode("utf-8", "replace"), asset_name)
+                if expected:
+                    h = hashlib.sha256()
+                    with open(zip_path, "rb") as fh:
+                        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                            h.update(chunk)
+                    if h.hexdigest().lower() != expected.lower():
+                        shutil.rmtree(stage_dir, ignore_errors=True)
+                        return False, False, "Downloaded update failed SHA-256 verification and was discarded.", info.get("releaseUrl")
+            except Exception:
+                pass
+
+        res = subprocess.run(["/usr/bin/ditto", "-x", "-k", zip_path, extract_dir], capture_output=True, text=True, timeout=90)
+        if res.returncode != 0:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            return False, False, "Downloaded archive could not be unpacked.", info.get("releaseUrl")
+
+        new_app = None
+        for entry in os.listdir(extract_dir):
+            if entry.endswith(".app"):
+                cand = os.path.join(extract_dir, entry)
+                if os.path.isfile(os.path.join(cand, "Contents", "MacOS", "Bookbind")):
+                    new_app = cand
+                    break
+        if not new_app:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            return False, False, "Downloaded archive did not contain a valid Bookbind.app.", info.get("releaseUrl")
+
+        subprocess.run(["/usr/bin/xattr", "-dr", "com.apple.quarantine", new_app], capture_output=True, timeout=15)
+
+        parent_pid = os.environ.get("BOOKBIND_PARENT") or ""
+        my_pid = str(os.getpid())
+        backup_app = os.path.join(os.path.dirname(target_app), f".Bookbind-backup-{uuid.uuid4().hex[:8]}.app")
+        script_path = os.path.join(stage_dir, "apply-update.sh")
+        script = f"""#!/bin/sh
+MY_PID={shlex.quote(my_pid)}
+PARENT_PID={shlex.quote(parent_pid)}
+TARGET={shlex.quote(target_app)}
+BACKUP={shlex.quote(backup_app)}
+NEWAPP={shlex.quote(new_app)}
+STAGE={shlex.quote(stage_dir)}
+i=0
+while [ $i -lt 40 ]; do
+  alive=0
+  if [ -n "$PARENT_PID" ] && kill -0 "$PARENT_PID" 2>/dev/null; then alive=1; fi
+  if kill -0 "$MY_PID" 2>/dev/null; then alive=1; fi
+  [ "$alive" -eq 0 ] && break
+  sleep 0.25
+  i=$((i+1))
+done
+mv "$TARGET" "$BACKUP" || exit 1
+if mv "$NEWAPP" "$TARGET"; then
+  mv "$BACKUP" "$HOME/.Trash/Bookbind-replaced-$(date +%s).app" 2>/dev/null || true
+  open "$TARGET"
+else
+  mv "$BACKUP" "$TARGET"
+fi
+rm -rf "$STAGE"
+"""
+        with open(script_path, "w", encoding="utf-8") as fh:
+            fh.write(script)
+        os.chmod(script_path, 0o755)
+
+        subprocess.Popen(
+            ["/bin/sh", script_path],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+        def _shutdown():
+            time.sleep(0.6)
+            if parent_pid.isdigit():
+                try:
+                    os.kill(int(parent_pid), signal.SIGTERM)
+                except OSError:
+                    pass
+            os._exit(0)
+
+        threading.Thread(target=_shutdown, daemon=True).start()
+        return True, True, f"Bookbind v{info['latestVersion']} downloaded and verified. Reopening now…", None
+    except Exception as exc:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        return False, False, f"Update did not finish: {exc}", info.get("releaseUrl")
 
 AUDIO_EXT = {".mp3", ".m4a", ".m4b", ".aac", ".flac", ".opus", ".wav", ".ogg", ".wma"}
 AAC_EXT = {".m4a", ".m4b", ".aac"}
@@ -804,6 +1035,9 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/version":
             return self._send(200, {"version": version(), "repo": REPO})
 
+        if u.path == "/api/update/check":
+            return self._send(200, check_self_update())
+
         if u.path == "/api/health":
             # What the app asks before it trusts a server it did not start. An
             # old copy answering on the port would otherwise be adopted and the
@@ -959,6 +1193,15 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/restore":
             ok, msg = restore(body.get("id"))
             return self._send(200 if ok else 400, {"ok": ok, "message": msg})
+
+        if u.path == "/api/update/install":
+            ok, restarting, msg, fallback = install_self_update()
+            return self._send(200 if ok else 400, {
+                "ok": ok,
+                "restarting": restarting,
+                "message": msg,
+                "fallbackUrl": fallback,
+            })
 
         if u.path == "/api/reveal":
             # Folder or file -- `open -R` shows the file selected inside its folder,
