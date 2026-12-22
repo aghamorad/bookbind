@@ -88,6 +88,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          (cd dist && sha256sum *.zip > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
           # The notes travel with the version, in RELEASE_NOTES.md, instead of in
           # this file. They used to live in a heredoc here and it survived two
           # releases, so 1.5.0's readers were told about 1.4.0's feature.
@@ -97,10 +99,10 @@ jobs:
             NOTES=(--generate-notes)
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/*.zip --clobber
+            gh release upload "$TAG" dist/*.zip dist/SHA256SUMS.txt --clobber
             gh release edit "$TAG" "${NOTES[@]}"
           else
-            gh release create "$TAG" dist/*.zip --title "Bookbind ${TAG#v}" "${NOTES[@]}"
+            gh release create "$TAG" dist/*.zip dist/SHA256SUMS.txt --title "Bookbind ${TAG#v}" "${NOTES[@]}"
           fi
           gh release view "$TAG" --json isDraft,tagName,assets
 
@@ -267,4 +269,8 @@ jobs:
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
           gh release upload "$TAG" out/*.zip --clobber
+          mkdir -p sums
+          gh release download "$TAG" --pattern '*.zip' --dir sums --clobber
+          (cd sums && shasum -a 256 *.zip > SHA256SUMS.txt)
+          gh release upload "$TAG" sums/SHA256SUMS.txt --clobber
           gh release view "$TAG" --json assets -q '.assets[] | "\(.name) \(.size)"'

@@ -171,14 +171,33 @@ def check_self_update():
         }
 
 
+def is_allowed_update_url(url):
+    from urllib.parse import urlparse
+    try:
+        parsed = urlparse(str(url or ""))
+        host = (parsed.hostname or "").lower()
+        return parsed.scheme.lower() == "https" and host in (
+            "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+        )
+    except Exception:
+        return False
+
+
 def install_self_update():
     info = check_self_update()
     if not info.get("updateAvailable"):
         return True, False, f"Bookbind v{info.get('currentVersion')} is already up to date.", info.get("releaseUrl")
     dl_url = info.get("downloadUrl")
     asset_name = info.get("assetName")
+    sums_url = info.get("checksumsUrl")
     if not dl_url or not asset_name:
         return False, False, "No macOS app package was attached to this release.", info.get("releaseUrl")
+    if not is_allowed_update_url(dl_url):
+        return False, False, "Update download link is not from an official GitHub HTTPS host; update aborted.", info.get("releaseUrl")
+    if not sums_url or not is_allowed_update_url(sums_url):
+        return False, False, "This release is missing SHA256SUMS.txt; refusing to install an unverified update.", info.get("releaseUrl")
 
     target_app = find_running_app_bundle()
     if not target_app or not os.access(os.path.dirname(target_app), os.W_OK):
@@ -194,21 +213,19 @@ def install_self_update():
         with urllib.request.urlopen(req, timeout=240, context=ctx) as resp, open(zip_path, "wb") as out:
             shutil.copyfileobj(resp, out, length=1024 * 1024)
 
-        sums_url = info.get("checksumsUrl")
-        if sums_url:
-            sreq = urllib.request.Request(sums_url, headers={"User-Agent": f"Bookbind/{version()}"})
-            with urllib.request.urlopen(sreq, timeout=20, context=ctx) as sresp:
-                expected = parse_sha256sums(sresp.read().decode("utf-8", "replace"), asset_name)
-            if not expected:
-                shutil.rmtree(stage_dir, ignore_errors=True)
-                return False, False, "Could not verify SHA-256 checksum from release; update aborted safely.", info.get("releaseUrl")
-            h = hashlib.sha256()
-            with open(zip_path, "rb") as fh:
-                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                    h.update(chunk)
-            if h.hexdigest().lower() != expected.lower():
-                shutil.rmtree(stage_dir, ignore_errors=True)
-                return False, False, "Downloaded update failed SHA-256 verification and was discarded.", info.get("releaseUrl")
+        sreq = urllib.request.Request(sums_url, headers={"User-Agent": f"Bookbind/{version()}"})
+        with urllib.request.urlopen(sreq, timeout=20, context=ctx) as sresp:
+            expected = parse_sha256sums(sresp.read().decode("utf-8", "replace"), asset_name)
+        if not expected:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            return False, False, "Could not verify SHA-256 checksum from release; update aborted safely.", info.get("releaseUrl")
+        h = hashlib.sha256()
+        with open(zip_path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        if h.hexdigest().lower() != expected.lower():
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            return False, False, "Downloaded update failed SHA-256 verification and was discarded.", info.get("releaseUrl")
 
         res = subprocess.run(["/usr/bin/ditto", "-x", "-k", zip_path, extract_dir], capture_output=True, text=True, timeout=90)
         if res.returncode != 0:
