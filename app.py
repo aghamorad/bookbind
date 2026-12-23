@@ -161,6 +161,9 @@ def check_self_update():
             "canSelfReplace": writable,
         }
     except Exception as exc:
+        fb = _check_self_update_via_redirect(cur, fallback_url)
+        if fb is not None:
+            return fb
         return {
             "updateAvailable": False,
             "currentVersion": cur,
@@ -169,6 +172,55 @@ def check_self_update():
             "canSelfReplace": False,
             "error": str(exc),
         }
+
+
+def _check_self_update_via_redirect(cur, fallback_url):
+    """Zero-API-quota fallback when api.github.com returns 403/429."""
+    try:
+        head_req = urllib.request.Request(
+            fallback_url,
+            method="HEAD",
+            headers={"User-Agent": f"Bookbind/{cur}"},
+        )
+        with urllib.request.urlopen(head_req, timeout=9, context=ssl.create_default_context()) as resp:
+            final_url = resp.geturl()
+        if "/releases/tag/" not in final_url:
+            return None
+        tag = final_url.rsplit("/releases/tag/", 1)[-1].split("?")[0].strip("/")
+        latest = tag.lstrip("vV")
+        if not latest:
+            return None
+        sums_url = f"https://github.com/{REPO}/releases/download/{tag}/SHA256SUMS.txt"
+        assets = [{"name": "SHA256SUMS.txt", "browser_download_url": sums_url}]
+        sums_req = urllib.request.Request(sums_url, headers={"User-Agent": f"Bookbind/{cur}"})
+        with urllib.request.urlopen(sums_req, timeout=9, context=ssl.create_default_context()) as sresp:
+            if sresp.status != 200:
+                return None
+            sums_text = sresp.read().decode("utf-8", errors="replace")
+        for line in sums_text.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2:
+                fname = parts[-1].lstrip("*")
+                assets.append({
+                    "name": fname,
+                    "browser_download_url": f"https://github.com/{REPO}/releases/download/{tag}/{fname}",
+                })
+        asset_name, dl_url, parsed_sums = select_macos_asset(assets)
+        avail = bool(dl_url and is_newer_version(latest, cur))
+        app_bundle = find_running_app_bundle()
+        writable = bool(app_bundle and os.access(os.path.dirname(app_bundle), os.W_OK))
+        return {
+            "updateAvailable": avail,
+            "currentVersion": cur,
+            "latestVersion": latest,
+            "assetName": asset_name,
+            "downloadUrl": dl_url,
+            "checksumsUrl": parsed_sums,
+            "releaseUrl": final_url,
+            "canSelfReplace": writable,
+        }
+    except Exception:
+        return None
 
 
 def is_allowed_update_url(url):
