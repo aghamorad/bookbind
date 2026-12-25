@@ -15,6 +15,7 @@ import queue
 import re
 import shlex
 import shutil
+import sys
 import signal
 import ssl
 import subprocess
@@ -91,7 +92,39 @@ def parse_sha256sums(text, asset_name):
     return None
 
 
-def select_macos_asset(assets, machine=None):
+def is_bundled_install():
+    """True when this copy is a standalone build that carries its own engine and ffmpeg.
+
+    The standalone zips put a frozen BookbindServer and static ffmpeg/ffprobe in
+    `Contents/Resources/bin`; the lightweight zip puts app.py there instead and
+    relies on a Homebrew Python and ffmpeg. Replacing a standalone copy with the
+    lightweight zip would leave it depending on tools the user never installed.
+    """
+    if getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS"):
+        return True
+    # Only this copy's own files count. find_running_app_bundle() is deliberately
+    # not used: it falls back to /Applications/Bookbind.app, which may be a
+    # different copy from the one that is running.
+    roots = [HERE, os.path.dirname(HERE)]
+    cur = os.path.abspath(HERE)
+    for _ in range(5):
+        if cur.endswith(".app"):
+            roots.append(os.path.join(cur, "Contents", "Resources"))
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    for root in roots:
+        for name in ("BookbindServer", "ffmpeg"):
+            if os.path.isfile(os.path.join(root, "bin", name)):
+                return True
+    return False
+
+
+def select_macos_asset(assets, machine=None, bundled=None):
+    if bundled is None:
+        bundled = is_bundled_install()
     arch = (machine or platform.machine() or "").lower()
     is_arm = arch in ("arm64", "aarch64")
     silicon = intel = universal = generic = None
@@ -113,7 +146,13 @@ def select_macos_asset(assets, machine=None):
                 universal = (name, url)
             elif "macos" in low:
                 generic = (name, url)
-    chosen = (silicon or universal or generic) if is_arm else (intel or universal or generic)
+    # A standalone install only ever takes a standalone (or universal) build. When
+    # the release is missing it, there is no update rather than a silent downgrade
+    # to the lightweight zip. A lightweight install keeps its old behaviour.
+    if bundled:
+        chosen = (silicon or universal) if is_arm else (intel or universal)
+    else:
+        chosen = (silicon or universal or generic) if is_arm else (intel or universal or generic)
     if not chosen:
         return None, None, sums_url
     return chosen[0], chosen[1], sums_url
