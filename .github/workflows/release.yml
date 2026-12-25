@@ -117,22 +117,25 @@ jobs:
           # share a URL. `want` is checked against the downloaded binaries, because a
           # wrong URL here tends to serve a valid binary rather than 404.
           #
-          # Both rows come from osxexperts. The intel row used to come from
-          # evermeet.cx, which started answering the runners with a bare
-          # `curl: (22) 429` -- v1.4.0 lost its intel zip to it twice, and the retry
-          # changed nothing, so the host is rate-limiting these IPs rather than
-          # having a bad minute. osxexperts' intel pair is x86_64 and links only
-          # against /usr/lib and /System/Library, which is all the check below asks.
+          # Both rows come from Martin Riedl's static builds
+          # (ffmpeg.martin-riedl.de), pinned to the latest *release* build rather
+          # than the nightly snapshot. They used to come from osxexperts, whose
+          # host stopped resolving (`curl: (6) Could not resolve host`) and cost
+          # v1.5.4 both standalone zips; before that the intel row came from
+          # evermeet.cx, which rate-limited the runners with `curl: (22) 429`.
+          # Riedl's macOS pair is static -- it links only against /usr/lib and
+          # /System/Library -- and is built with libmp3lame, which is all the
+          # checks below ask.
           - runner: macos-15-intel
             arch: intel
             want: x86_64
-            ffmpeg_url: https://www.osxexperts.net/ffmpeg80intel.zip
-            ffprobe_url: https://www.osxexperts.net/ffprobe80intel.zip
+            ffmpeg_url: https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffmpeg.zip
+            ffprobe_url: https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffprobe.zip
           - runner: macos-15
             arch: silicon
             want: arm64
-            ffmpeg_url: https://www.osxexperts.net/ffmpeg91arm.zip
-            ffprobe_url: https://www.osxexperts.net/ffprobe91arm.zip
+            ffmpeg_url: https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip
+            ffprobe_url: https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -148,8 +151,10 @@ jobs:
           # The two endpoints differ by one path segment, and the wrong one does not
           # 404 -- it quietly serves ffmpeg again, so the copy below would fail with a
           # confusing "no such file" instead of a bad URL.
-          curl -fsSL -o /tmp/ffmpeg.zip  "${{ matrix.ffmpeg_url }}"
-          curl -fsSL -o /tmp/ffprobe.zip "${{ matrix.ffprobe_url }}"
+          # Retries ride out a transient DNS or network failure instead of losing
+          # the standalone zip for the whole release.
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o /tmp/ffmpeg.zip  "${{ matrix.ffmpeg_url }}"
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o /tmp/ffprobe.zip "${{ matrix.ffprobe_url }}"
           # Unpacked into separate directories so identical filenames cannot collide.
           unzip -qo /tmp/ffmpeg.zip  -d /tmp/z1
           unzip -qo /tmp/ffprobe.zip -d /tmp/z2
