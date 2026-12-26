@@ -1,3 +1,13 @@
+## 1.5.5 — private QA candidate (not published)
+
+- Reviewed chapter identity is carried from the list to the engine. A changed input or existing output stops the job; original chapters remain recoverable.
+- Mixed-format chapters are normalized independently and validated against decoded output. A partial book with unreadable tracks requires explicit consent.
+- Undo is recoverable and retains the verified merged copy, rather than deleting it. Older identity-free receipts require manual review.
+- The window authenticates its own local server and does not adopt strangers. Updates are checksum-verified archive handoffs, never automatic replacement.
+- Late folder scans and failed status requests cannot silently substitute another book. Long errors preserve reachable recovery controls.
+
+Local regression and package verification are documented in the project QA handoff. Native Intel, physical input and signed/notarized public-release gates remain open.
+
 ## 1.5.2 — progress stays live while a bind is running
 
 The job worker held the queue's lock for the whole encode. The page asks the job

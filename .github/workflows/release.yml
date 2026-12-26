@@ -16,7 +16,24 @@ permissions:
   contents: read
 
 jobs:
+  qa:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - name: Run isolated engine, transport and UI regression checks
+        run: |
+          python3 -m venv /tmp/bookbind-qa-venv
+          /tmp/bookbind-qa-venv/bin/pip install mutagen==1.47.0
+          brew install ffmpeg node
+          /tmp/bookbind-qa-venv/bin/python -m unittest discover -s tests -v
+          node --test tests/test_ui_state.cjs
+          python3 script/check_harness.py
+          swiftc tests/test_modal_layout.swift -o /tmp/bookbind-layout-probe
+          /tmp/bookbind-layout-probe static/index.html /tmp/bookbind-layout.png 580 500
   lightweight:
+    needs: qa
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -98,6 +115,7 @@ jobs:
           path: dist/*.zip
 
   bundled:
+    needs: qa
     name: bundled (${{ matrix.arch }})
     strategy:
       fail-fast: false
@@ -265,6 +283,7 @@ jobs:
           test "$STATE" = done
           ls -l /tmp/fix
           kill %1
+          python3 script/test_extracted_runtime.py "$RES" "${{ matrix.want }}"
 
       - uses: actions/upload-artifact@v4
         with:
