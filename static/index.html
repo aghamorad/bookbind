@@ -225,7 +225,9 @@
     <div id="typed" hidden>
       <div class="path" style="display:flex;gap:9px;margin-top:12px">
         <input type="text" id="folder" class="mono"
-               placeholder="/Volumes/DRIVE/Audiobooks/Author, Title (2020)">
+               placeholder="/Volumes/DRIVE/Audiobooks/Author, Title (2020)" aria-label="Folder path"
+               onkeydown="if(event.key==='Enter') scan()">
+        <button class="small" onclick="scan()">Load</button>
         <button class="small" onclick="toggleBrowse()">Browse&hellip;</button>
       </div>
       <div class="browse" id="browse"></div>
@@ -309,7 +311,7 @@
 <aside>
   <div class="card">
     <h2>Jobs</h2>
-    <div id="jobs"><div class="empty">Nothing running yet.</div></div>
+    <p id="jobsstatus" class="hint" role="status"></p><div id="jobs"><div class="empty">Nothing running yet.</div></div>
   </div>
 </aside>
 </main>
@@ -352,6 +354,9 @@ const $ = id => document.getElementById(id);
 let coverUrl = null, timer = null, browsePath = null;
 let folder = '';                 // the folder the book will be written into
 let list = [];                   // [{path, name, rel, secs, title, on}]
+let sourceEpoch = 0, browseEpoch = 0, scanPending = false, startPending = false;
+let pollEpoch = 0, lookupEpoch = 0;
+function refreshGo() { $('go').disabled = scanPending || startPending; }
 
 const esc = s => (s ?? '').toString().replace(/[&<>"']/g, c =>
   ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -422,8 +427,20 @@ async function chooseFolder() {
   if (r.unsupported) { $('typed').hidden = false; toggleBrowse(); }
 }
 
-function setFolder(p, {quiet} = {}) {
-  folder = p || '';
+function setFolder(p, {quiet, preserveSources} = {}) {
+  const next = p || '';
+  if (next !== folder && !preserveSources) {
+    ++sourceEpoch; ++lookupEpoch; scanPending = false; list = [];
+    $('scanout').innerHTML = ''; $('planout').innerHTML = '';
+    // A folder selection is a new book, not a transfer of the earlier draft.
+    if (folder) {
+      $('author').value = ''; $('title').value = ''; $('year').value = '';
+      $('narrator').value = ''; clearCover();
+    }
+    $('searchout').innerHTML = '';
+  }
+  folder = next;
+  drawFiles(); refreshGo();
   $('folder').value = folder;
   $('folderline').hidden = !folder;
   $('folderat').textContent = folder;
@@ -454,7 +471,9 @@ function toggleBrowse() {
 }
 
 async function listDir(p) {
+  const epoch = ++browseEpoch;
   const r = await api('/api/browse' + (p ? '?path=' + encodeURIComponent(p) : ''));
+  if (epoch !== browseEpoch) return;
   if (r.error) { $('browse').innerHTML = `<div>${esc(r.error)}</div>`; return; }
   browsePath = r.path;
   const up = r.parent ? `<div onclick="listDir(this.dataset.p)" data-p="${esc(r.parent)}">
@@ -470,7 +489,6 @@ async function listDir(p) {
         <span><b>Use this folder</b> &mdash; ${r.audio} audio files here</span></div>` : '')
     + dirs + files + (!r.dirs.length && !files.length
         ? '<div><span class="n">nothing here</span></div>' : '');
-  setFolder(r.path, {quiet: true});
 }
 
 function useFolder(p) { setFolder(p); $('browse').classList.remove('on'); scan(); }
@@ -479,10 +497,17 @@ function useFolder(p) { setFolder(p); $('browse').classList.remove('on'); scan()
 async function scan() {
   const p = $('folder').value.trim();
   if (!p) return;
+  if (p !== folder) setFolder(p);
+  const epoch = ++sourceEpoch;
+  scanPending = true; refreshGo();
   $('scanout').innerHTML = '<p class="hint">reading the folder&hellip;</p>';
-  const r = await api('/api/scan?path=' + encodeURIComponent(p));
+  let r;
+  try { r = await api('/api/scan?path=' + encodeURIComponent(p)); }
+  catch (_) { r = {error:'Could not read the folder. Check the engine and try again.'}; }
+  if (epoch !== sourceEpoch) return;
+  scanPending = false; refreshGo();
   if (r.error) { $('scanout').innerHTML = `<div class="err">${esc(r.error)}</div>`; return; }
-  setFolder(r.path, {quiet: true});
+  setFolder(r.path, {quiet: true, preserveSources: true});
   list = r.files.map(f => ({...f, title: '', on: true}));
   $('rescan').hidden = false;
   $('scanout').innerHTML = `
@@ -515,14 +540,25 @@ async function addFiles() {
 /* Files handed in from anywhere -- the Finder panel, or the walker. */
 async function addPaths(paths) {
   const incoming = [].concat(paths).filter(Boolean);
-  const fresh = incoming.filter(p => !list.some(f => f.path === p));
+  if (scanPending) {
+    $('planout').innerHTML = '<p class="hint">Wait for the folder scan before adding files.</p>';
+    return;
+  }
+  const epoch = sourceEpoch;
+  const fresh = [...new Set(incoming)].filter(p => !list.some(f => f.path === p));
   if (!fresh.length) return;
   const r = await api('/api/look?' + fresh.map(p => 'path=' + encodeURIComponent(p)).join('&'));
+  if (epoch !== sourceEpoch) return;
   if (r.error) { $('scanout').innerHTML = `<div class="err">${esc(r.error)}</div>`; return; }
-  list = list.concat(r.files.map(f => ({...f, title: '', on: true})));
+  const seen = new Set(list.map(f => f.path));
+  list = list.concat(r.files.filter(f => {
+    if (seen.has(f.path)) return false;
+    seen.add(f.path); return true;
+  }).map(f => ({...f, title: '', on: true})));
   if (!folder) {
     const w = await api('/api/where?' + list.map(f => 'path=' + encodeURIComponent(f.path)).join('&'));
-    if (w.folder) setFolder(w.folder);
+    if (epoch !== sourceEpoch) return;
+    if (!folder && w.folder) setFolder(w.folder, {preserveSources: true});
   }
   $('clearfiles').hidden = false;
   drawFiles();
@@ -530,6 +566,7 @@ async function addPaths(paths) {
 }
 
 function clearFiles() {
+  ++sourceEpoch; scanPending = false; refreshGo();
   list = []; drawFiles();
   $('scanout').innerHTML = '';
 }
@@ -611,7 +648,9 @@ async function lookup() {
   const a = $('author').value.trim(), t = $('title').value.trim();
   if (!a && !t) return;
   $('searchout').innerHTML = '<p class="hint">searching&hellip;</p>';
+  const epoch = ++lookupEpoch;
   const r = await api('/api/search?author=' + encodeURIComponent(a) + '&title=' + encodeURIComponent(t));
+  if (epoch !== lookupEpoch || a !== $('author').value.trim() || t !== $('title').value.trim()) return;
   if (r.error || !r.results.length) {
     $('searchout').innerHTML = `<p class="hint">No catalogue match${r.error ? ' (' + esc(r.error) + ')' : ''}. Fill the fields by hand — that works fine.</p>`;
     return;
@@ -630,8 +669,10 @@ function useCandidate(json) {
   const c = JSON.parse(json);
   $('author').value = c.author;
   $('title').value  = c.title;
-  if (c.year) $('year').value = c.year;
-  if (c.narrator) $('narrator').value = c.narrator;
+  ++lookupEpoch;
+  $('year').value = c.year || '';
+  $('narrator').value = c.narrator || '';
+  clearCover();
   coverUrl = c.cover || null;
   if (coverUrl) {
     $('cover').src = coverUrl;
@@ -642,11 +683,16 @@ function useCandidate(json) {
 }
 
 function clearCover() {
-  coverUrl = null; $('coverbox').style.display = 'none'; $('clearc').style.display = 'none';
+  coverUrl = null; $('cover').removeAttribute('src'); $('coverbox').style.display = 'none'; $('clearc').style.display = 'none';
 }
 
 /* ---------- going ---------- */
 async function start() {
+  if (startPending || scanPending) return;
+  if ($('folder').value.trim() !== folder) {
+    $('planout').innerHTML = '<div class="err">The folder changed. Reload the files before making a book.</div>';
+    return;
+  }
   const chosen = list.filter(f => f.on);
   if (list.length && !chosen.length) {
     $('planout').innerHTML = '<div class="err">Every file is unticked &mdash; nothing to bind.</div>';
@@ -667,14 +713,18 @@ async function start() {
     cover: coverUrl, order: 'auto',
     bitrate: $('bitrate').value || null
   };
-  $('go').disabled = true;
+  startPending = true; refreshGo();
   $('planout').innerHTML = '<p class="hint">checking&hellip;</p>';
   dlgStart();
-  const r = await api('/api/start', body);
-  $('go').disabled = false;
+  let r;
+  try { r = await api('/api/start', body); }
+  catch (_) { r = {error:'The engine did not answer. Check Jobs before trying again.'}; }
+  finally { startPending = false; refreshGo(); }
+  if (!r.job && !r.error) r.error = 'Could not confirm the job. Check Jobs before trying again.';
   if (r.error) {
     $('planout').innerHTML = `<div class="err">${esc(r.error)}</div>`;
-    dlgProblem('Could not start', r.error);
+    dlgProblem('Could not confirm the job', r.error);
+    poll(true);
     return;
   }
   const j = r.job;
@@ -704,7 +754,9 @@ async function bookbindDrop(paths) {
   bookbindDrag(false);
   const items = (Array.isArray(paths) ? paths : [paths]).filter(Boolean);
   if (!items.length) return;
+  const epoch = sourceEpoch;
   const r = await api('/api/drop', {paths: items});
+  if (epoch !== sourceEpoch) return;
   if (r.error) { $('scanout').innerHTML = `<div class="err">${esc(r.error)}</div>`; return; }
   if (!r.folders.length && !r.audio.length) {
     $('scanout').innerHTML = `<div class="err">Nothing in that drop looked like audio.
@@ -714,7 +766,9 @@ async function bookbindDrop(paths) {
   const said = [];
   if (r.folders.length) {
     setFolder(r.folders[0]);
+    const scanEpoch = sourceEpoch + 1;
     await scan();
+    if (scanEpoch !== sourceEpoch) return;
     if (r.folders.length > 1)
       said.push(`You dropped ${r.folders.length} folders, so it used ${base(r.folders[0])}.`);
   }
@@ -939,8 +993,19 @@ document.addEventListener('keydown', e => {
 
 /* ---------- jobs ---------- */
 async function poll(force) {
-  const r = await api('/api/jobs');
-  const jobs = r.jobs || [];
+  const epoch = ++pollEpoch;
+  let r;
+  try { r = await api('/api/jobs'); }
+  catch (_) { r = {error:'Engine unavailable'}; }
+  if (epoch !== pollEpoch) return;
+  clearTimeout(timer);
+  if (r.error || !Array.isArray(r.jobs)) {
+    if ($('jobsstatus')) $('jobsstatus').textContent = 'Could not refresh jobs. Last known status shown. Retrying…';
+    timer = setTimeout(poll, 3000);
+    return;
+  }
+  if ($('jobsstatus')) $('jobsstatus').textContent = '';
+  const jobs = r.jobs;
   lastJobs = jobs;
   const live = jobs.some(running);
   $('jobs').innerHTML = jobs.length ? jobs.map(renderJob).join('')
@@ -1009,6 +1074,7 @@ document.addEventListener('DOMContentLoaded', () => {
   checkVersion();
   // The app hands us ?folder=… when it was given a folder to open on, which is
   // the same thing as the person having picked that folder by hand.
+  poll(true);
   const f = new URLSearchParams(location.search).get('folder');
   if (f) { setFolder(f); scan(); }
 });
