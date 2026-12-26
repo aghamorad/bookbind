@@ -702,12 +702,17 @@ async function start() {
     $('planout').innerHTML = '<div class="err">Pick a folder, or add files, first.</div>';
     return;
   }
-  const titles = {};
+  if (chosen.some(f => !Array.isArray(f.identity))) {
+    $('planout').innerHTML = '<div class="err">Reload or re-add the files so their identities can be checked.</div>';
+    return;
+  }
+  const identities = Object.fromEntries(chosen.map(f => [f.path, f.identity]));
+  const titles = Object.create(null);
   chosen.forEach(f => { if (f.title.trim()) titles[f.path] = f.title.trim(); });
   const body = {
     folder: $('folder').value.trim(),
     files: chosen.map(f => f.path),
-    titles,
+    identities, titles,
     author: $('author').value, title: $('title').value,
     year: $('year').value, narrator: $('narrator').value,
     cover: coverUrl, order: 'auto',

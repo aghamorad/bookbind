@@ -19,7 +19,7 @@ function harness(handler) {
   vm.runInContext('api = handler',ctx);
   return {run:s=>vm.runInContext(s,ctx),node,pendingTimers};
 }
-const row = p=>({path:p,name:p.split('/').pop(),rel:p.split('/').pop(),secs:2,track:'1'});
+const row = p=>({path:p,name:p.split('/').pop(),rel:p.split('/').pop(),secs:2,track:'1',identity:['1','2','3','4']});
 const result = p=>({path:p,files:[row(p+'/1.mp3')],count:1,secs:2,size:100,tagged:1,orig:false,already:[]});
 const job = {id:'123',name:'Synthetic',state:'encoding',n:1,secs:2,pct:1,elapsed:1,checks:[],log:[]};
 
@@ -62,7 +62,7 @@ test('clear list during a pending add does not resurrect it',async()=>{
 });
 test('start network error does not strand a disabled button and spinner',async()=>{
   const h=harness(()=>Promise.reject(new Error('offline')));
-  h.run("setFolder('/chosen'); list=[{path:'/chosen/1.mp3',title:'',on:true}]");
+  h.run("setFolder('/chosen'); list=[{path:'/chosen/1.mp3',title:'',on:true,identity:['1','2','3','4']}]");
   await h.run('start()');
   assert.equal(h.node('go').disabled,false);
   assert.match(h.node('planout').innerHTML,/could|offline|engine/i);
@@ -91,4 +91,12 @@ test('choosing catalogue entry without artwork or narrator clears previous ones'
   assert.equal(h.node('narrator').value,'');
   assert.equal(h.node('year').value,'');
   assert.equal(h.node('coverbox').style.display,'none');
+});
+
+test('start carries the exact selected file identity strings to the server',async()=>{
+  let body;
+  const h=harness((path,b)=>{if(path==='/api/start')body=b;return Promise.resolve({error:'fixture only'})});
+  h.run("setFolder('/chosen'); list=[{path:'/chosen/1.mp3',title:'',on:true,identity:['1','2','3','1787687623405511234']}]");
+  await h.run('start()');
+  assert.equal(body.identities['/chosen/1.mp3'][3],'1787687623405511234');
 });
