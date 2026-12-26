@@ -356,6 +356,7 @@ let folder = '';                 // the folder the book will be written into
 let list = [];                   // [{path, name, rel, secs, title, on}]
 let sourceEpoch = 0, browseEpoch = 0, scanPending = false, startPending = false;
 let pollEpoch = 0, lookupEpoch = 0;
+let lockedCount = 0;
 function refreshGo() { $('go').disabled = scanPending || startPending; }
 
 const esc = s => (s ?? '').toString().replace(/[&<>"']/g, c =>
@@ -430,7 +431,7 @@ async function chooseFolder() {
 function setFolder(p, {quiet, preserveSources} = {}) {
   const next = p || '';
   if (next !== folder && !preserveSources) {
-    ++sourceEpoch; ++lookupEpoch; scanPending = false; list = [];
+    ++sourceEpoch; ++lookupEpoch; scanPending = false; list = []; lockedCount = 0;
     $('scanout').innerHTML = ''; $('planout').innerHTML = '';
     // A folder selection is a new book, not a transfer of the earlier draft.
     if (folder) {
@@ -509,6 +510,7 @@ async function scan() {
   if (r.error) { $('scanout').innerHTML = `<div class="err">${esc(r.error)}</div>`; return; }
   setFolder(r.path, {quiet: true, preserveSources: true});
   list = r.files.map(f => ({...f, title: '', on: true}));
+  lockedCount = (r.locked || []).length;
   $('rescan').hidden = false;
   $('scanout').innerHTML = `
     <div class="stat">
@@ -517,6 +519,7 @@ async function scan() {
       <div><b>${gb(r.size)}</b>on disk</div>
       <div><b>${r.tagged}/${r.count}</b>have track tags</div>
     </div>
+    ${lockedCount ? `<div class="err">This folder also contains ${lockedCount} unreadable encrypted track(s). They will not be included. <label><input id="skiplocked" type="checkbox"> I want a partial book using only the readable tracks.</label></div>` : ''}
     ${r.orig ? '<p class="hint">This folder already has an <b>_originals</b> subfolder.</p>' : ''}
     ${r.already.length ? `<p class="hint">This folder already holds
        ${r.already.map(esc).join(', ')} &mdash; left out of the list, since a finished
@@ -566,7 +569,7 @@ async function addPaths(paths) {
 }
 
 function clearFiles() {
-  ++sourceEpoch; scanPending = false; refreshGo();
+  ++sourceEpoch; scanPending = false; lockedCount = 0; refreshGo();
   list = []; drawFiles();
   $('scanout').innerHTML = '';
 }
@@ -704,13 +707,17 @@ async function start() {
     $('planout').innerHTML = '<div class="err">Reload or re-add the files so their identities can be checked.</div>';
     return;
   }
+  if (lockedCount && !$('skiplocked')?.checked) {
+    $('planout').innerHTML = '<div class="err">Some tracks cannot be read. Confirm that you want a partial book, or select a complete readable source.</div>';
+    return;
+  }
   const identities = Object.fromEntries(chosen.map(f => [f.path, f.identity]));
   const titles = Object.create(null);
   chosen.forEach(f => { if (f.title.trim()) titles[f.path] = f.title.trim(); });
   const body = {
     folder: $('folder').value.trim(),
     files: chosen.map(f => f.path),
-    identities, titles,
+    identities, titles, skip_locked: lockedCount > 0 && $('skiplocked')?.checked === true,
     author: $('author').value, title: $('title').value,
     year: $('year').value, narrator: $('narrator').value,
     cover: coverUrl, order: 'auto',
@@ -833,9 +840,10 @@ const STAGE = {
   queued: 'Waiting for the engine',
   encoding: 'Binding the audio',
   verifying: 'Checking the result',
-  'moving originals': 'Moving the originals aside'
+  'moving originals': 'Moving the originals aside',
+  publishing: 'Saving the verified book'
 };
-const running = j => !!j && ['queued', 'encoding', 'verifying', 'moving originals'].includes(j.state);
+const running = j => !!j && ['queued', 'encoding', 'verifying', 'moving originals', 'publishing'].includes(j.state);
 
 /* One number for the whole run, not just the encoder's own count. */
 function overall(j) {
@@ -844,7 +852,7 @@ function overall(j) {
     case 'done': return 100;
     case 'encoding': return 6 + Math.min(100, j.pct || 0) * 0.88;
     case 'verifying': return 95;
-    case 'moving originals': return 98;
+    case 'moving originals': case 'publishing': return 98;
     case 'queued': return 3;
     // A stopped or failed run keeps the bar where the encoder left it, so the
     // row does not read as "nothing happened" after ten minutes of work.
@@ -918,7 +926,7 @@ function dlgRender(j) {
     saved.innerHTML =
       `<div class="k">Saved to</div>
        <div class="p">${esc(j.out || j.folder)}</div>
-       <div class="sub">${esc(j.note || 'The book is written.')}${/moved/.test(j.note || '')
+       <div class="sub">${esc(j.note || 'The book is written.')}${j.can_restore
          ? ' Nothing was deleted — Undo, in the Jobs list, puts the originals back.'
          : ''}</div>`;
   } else {

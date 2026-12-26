@@ -618,7 +618,7 @@ def build_plan(folder, author, title, year, narrator, cover_path, order_method="
     # answer: merging the readable files would quietly hand back an abridged
     # copy. Naming the files by hand is a decision, not an accident, so that
     # case is left alone.
-    if not chosen:
+    if not chosen or reviewed is not None:
         locked = find_locked(folder)
         if locked and not skip_locked:
             return None, ("encrypted Audible source, needs keys: "
@@ -1341,7 +1341,7 @@ class Handler(BaseHTTPRequestHandler):
                 "files": rows,
                 "sample": [r["rel"] for r in rows[:6]],
                 "orig": os.path.isdir(os.path.join(folder, ORIG)),
-                "already": already})
+                "already": already, "locked": find_locked(folder)})
 
         if u.path == "/api/look":
             # Describe loose files -- the ones added by hand from somewhere else, so
@@ -1435,7 +1435,7 @@ class Handler(BaseHTTPRequestHandler):
                 body.get("title", "").strip(), body.get("year", "").strip(),
                 body.get("narrator", "").strip(), body.get("cover") or None,
                 body.get("order", "auto"), body.get("bitrate"),
-                body.get("files"), body.get("titles"), reviewed=body.get("identities"))
+                body.get("files"), body.get("titles"), skip_locked=body.get("skip_locked") is True, reviewed=body.get("identities"))
             if err:
                 return self._send(400, {"error": err})
             job = Job(plan)

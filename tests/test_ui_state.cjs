@@ -100,3 +100,12 @@ test('start carries the exact selected file identity strings to the server',asyn
   await h.run('start()');
   assert.equal(body.identities['/chosen/1.mp3'][3],'1787687623405511234');
 });
+test('scan advertises excluded unreadable tracks and blocks accidental partial book',async()=>{
+  let started=false;
+  const h=harness(path=>Promise.resolve(path==='/api/start'?(started=true,{error:'fixture only'}):{...result('/chosen'),locked:['locked.aax']}));
+  h.run("setFolder('/chosen')");await h.run('scan()');await h.run('start()');
+  assert.equal(started,false);
+  assert.match(h.node('scanout').innerHTML,/partial book/);
+  h.node('skiplocked').checked=true;await h.run('start()');
+  assert.equal(started,true);
+});
