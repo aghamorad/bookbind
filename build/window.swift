@@ -12,6 +12,7 @@
 import AppKit
 import UniformTypeIdentifiers
 import WebKit
+import CryptoKit
 
 let fm = FileManager.default
 
@@ -52,23 +53,37 @@ struct Trouble: Error {
 
 // ---------------------------------------------------------------- small tools
 
-func httpGet(_ url: String, timeout: TimeInterval = 1.5) -> String? {
-    guard let u = URL(string: url) else { return nil }
-    var req = URLRequest(url: u)
-    req.timeoutInterval = timeout
-    req.cachePolicy = .reloadIgnoringLocalCacheData
-    var body: String?
-    let done = DispatchSemaphore(value: 0)
-    URLSession.shared.dataTask(with: req) { data, _, _ in
-        if let data { body = String(data: data, encoding: .utf8) }
-        done.signal()
-    }.resume()
-    _ = done.wait(timeout: .now() + timeout + 1)
-    return body
+final class NoRedirect: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
 }
 
-func answered(_ port: Int) -> Bool {
-    httpGet("http://127.0.0.1:\(port)/api/home", timeout: 0.6)?.contains("\"home\"") == true
+func answered(_ port: Int, _ pid: Int32, _ secret: String) -> Bool {
+    let conf = URLSessionConfiguration.ephemeral
+    conf.connectionProxyDictionary = [:]
+    conf.httpShouldSetCookies = false
+    conf.urlCredentialStorage = nil
+    let session = URLSession(configuration: conf, delegate: NoRedirect(), delegateQueue: nil)
+    defer { session.invalidateAndCancel() }
+    let url = URL(string: "http://127.0.0.1:\(port)/ready")!
+    var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.6)
+    req.httpShouldUsePipelining = false
+    let done = DispatchSemaphore(value: 0)
+    let proof = SHA256.hash(data: Data(("Bookbind readiness:" + secret).utf8)).map { String(format:"%02x", $0) }.joined()
+    let result = NSMutableData()
+    session.dataTask(with: req) { data, res, _ in
+        if let res = res as? HTTPURLResponse, res.statusCode == 200, res.url == url,
+           let data, data.count < 512 { result.setData(data) }
+        done.signal()
+    }.resume()
+    guard done.wait(timeout: .now()+1) == .success,
+          let obj = try? JSONSerialization.jsonObject(with: result as Data) as? [String:Any]
+          else { return false }
+    return obj["pid"] as? Int32 == pid && obj["proof"] as? String == proof
 }
 
 /// Nothing listening on this port? Then it is ours to take.
@@ -125,17 +140,12 @@ final class Server {
     private var log: FileHandle?
 
     func start() throws {
-        // An instance that is already running is somebody else's; just show it.
-        for p in 8765...8774 where answered(p) {
-            port = p
-            url = URL(string: "http://127.0.0.1:\(p)/")!
-            return
-        }
+        let secret = UUID().uuidString + UUID().uuidString
         guard let p = (8765...8774).first(where: free) else {
             throw Trouble("Every port from 8765 to 8774 is taken.\n\nQuit whatever is using them and open Bookbind again.")
         }
         port = p
-        url = URL(string: "http://127.0.0.1:\(p)/")!
+        url = URL(string: "http://127.0.0.1:\(p)/#session=\(secret)")!
 
         let pr = Process()
         var env = ProcessInfo.processInfo.environment
@@ -159,6 +169,7 @@ final class Server {
             throw Trouble("Bookbind cannot find its own program files — the app looks incomplete.\n\nDownload it again.")
         }
 
+        env["BOOKBIND_SESSION"] = secret
         env["BOOKBIND_PORT"] = String(p)
         env["PYTHONUNBUFFERED"] = "1"
         // So the server can quit when we do, rather than outliving a force-quit and
@@ -166,8 +177,11 @@ final class Server {
         env["BOOKBIND_PARENT"] = String(ProcessInfo.processInfo.processIdentifier)
         pr.environment = env
 
-        fm.createFile(atPath: Where.logFile, contents: nil)
-        log = try? FileHandle(forWritingTo: URL(fileURLWithPath: Where.logFile))
+        let logPath = CommandLine.arguments.contains("--verify-local-startup") ?
+            (NSTemporaryDirectory() as NSString).appendingPathComponent("Bookbind-check-" + UUID().uuidString + ".log") : Where.logFile
+        fm.createFile(atPath: logPath, contents: nil, attributes:[.posixPermissions:0o600])
+        log = try? FileHandle(forWritingTo: URL(fileURLWithPath: logPath))
+        if CommandLine.arguments.contains("--verify-local-startup") { try? fm.removeItem(atPath:logPath) }
         log?.seekToEndOfFile()
         if let log {
             pr.standardOutput = log
@@ -181,11 +195,11 @@ final class Server {
         owned = true
 
         for _ in 0..<120 {
-            if answered(p) { return }
+            if pr.isRunning && answered(p, pr.processIdentifier, secret) { return }
             if !pr.isRunning { break }
             usleep(250_000)
         }
-        if answered(p) { return }
+        if pr.isRunning && answered(p, pr.processIdentifier, secret) { return }
         throw Trouble("The server stopped on startup.\n\nWhat it said is in:\n\n\(Where.logFile)")
     }
 
@@ -386,6 +400,9 @@ final class MainWindow: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
     // MARK: what the page asks for
 
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
+        let origin = message.frameInfo.securityOrigin
+        guard message.frameInfo.isMainFrame, origin.protocol == "http", origin.host == "127.0.0.1",
+              origin.port == server.port, server.process?.isRunning == true else { return }
         guard let body = message.body as? [String: Any],
               let cmd = body["cmd"] as? String else { return }
         let id = body["id"] as? Int ?? 0
@@ -469,13 +486,12 @@ final class MainWindow: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
         var isDir: ObjCBool = false
         fm.fileExists(atPath: path, isDirectory: &isDir)
         let u = URL(fileURLWithPath: path)
-        if isDir.boolValue { NSWorkspace.shared.open(u) }
-        else { NSWorkspace.shared.activateFileViewerSelecting([u]) }
+        NSWorkspace.shared.activateFileViewerSelecting([u])
         reply(id, ["ok": true])
     }
 
     private func openURL(_ id: Int, _ url: String?) {
-        if let url, let u = URL(string: url) { NSWorkspace.shared.open(u) }
+        guard let url, let u = URL(string: url), Self.external(u) else { reply(id, ["error":"Not a web link"]);return }; NSWorkspace.shared.open(u)
         reply(id, ["ok": true])
     }
 
@@ -483,20 +499,26 @@ final class MainWindow: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
 
     func webView(_ w: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        if let u = action.request.url, let host = u.host,
-           host != "127.0.0.1" && host != "localhost" {
-            NSWorkspace.shared.open(u)          // a link out goes to the browser
-            decisionHandler(.cancel)
-            return
+        guard let u = action.request.url else { decisionHandler(.cancel);return }
+        if u.absoluteString == "about:blank" || (u.scheme == "http" && u.host == "127.0.0.1" &&
+            u.port == server.port && u.user == nil && u.password == nil &&
+            (u.path == "/" || u.path == "/index.html") && server.process?.isRunning == true) {
+            decisionHandler(.allow);return
         }
-        decisionHandler(.allow)
+        if action.navigationType == .linkActivated && Self.external(u) { NSWorkspace.shared.open(u) }
+        decisionHandler(.cancel)
+    }
+
+    static func external(_ url: URL) -> Bool {
+        url.scheme == "https" && url.host == "github.com" && url.user == nil && url.password == nil && url.port == nil
     }
 
     func webView(_ w: WKWebView, createWebViewWith config: WKWebViewConfiguration,
                  for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let u = action.request.url { NSWorkspace.shared.open(u) }
+        if action.navigationType == .linkActivated, let u = action.request.url, Self.external(u) { NSWorkspace.shared.open(u) }
         return nil
     }
+
 }
 
 // ------------------------------------------------------------------- the app
@@ -592,6 +614,18 @@ struct Bookbind {
         if CommandLine.arguments.contains(where: { $0 == "-h" || $0 == "--help" }) {
             FileHandle.standardOutput.write(Data(usage.utf8))
             exit(0)
+        }
+        if CommandLine.arguments.contains("--verify-local-startup") {
+            let probe = Server()
+            do {
+                try probe.start()
+                guard probe.process?.isRunning == true, probe.owned, probe.url.fragment?.hasPrefix("session=") == true else {
+                    throw Trouble("Readiness did not match the owned child.")
+                }
+                probe.stop()
+                print("Verified owned Bookbind child PID and readiness proof.")
+                return
+            } catch { probe.stop(); FileHandle.standardError.write(Data("Owned child startup failed.\n".utf8)); exit(1) }
         }
         let app = NSApplication.shared
         let delegate = BookbindApp()

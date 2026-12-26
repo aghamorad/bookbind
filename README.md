@@ -141,13 +141,19 @@ If one of those is missing, the app tells you which and prints the command to fi
 double-click. Right-click `Bookbind.app` → **Open** → **Open**. After that it launches
 normally.
 
+### Checking for an update
+
+Click the version in the footer to check GitHub. Launching the reader does not check the network. A new stable release must have a checksum for the exact Intel or Apple Silicon archive; the download is checked against the version and checksum you reviewed. The verified ZIP is saved in its own Downloads folder with macOS quarantine intact. It does **not** close, replace or delete your installed app. Open the archive in Finder and apply your usual Mac security checks before deciding whether to replace anything.
+
+For maintainers: set each reviewed upstream FFmpeg and ffprobe archive SHA-256 in the repository variables `BOOKBIND_{FFMPEG,FFPROBE}_{INTEL,SILICON}_SHA256` before running the release workflow. The job deliberately stops if either is missing. Both bundled architecture checks and the lightweight archive must pass before publishing one complete manifest under a new tag. Do not republish a different binary under an already issued version.
+
 ## Running from source
 
 ```bash
 python3 app.py
 ```
 
-and open <http://127.0.0.1:8765>. Needs `python3`, `mutagen`, and `ffmpeg`/`ffprobe` on
+and open the private link printed in that Terminal. Keep the link to yourself: it authorizes that session. Restarting Bookbind makes a new link. Needs `python3`, `mutagen`, and `ffmpeg`/`ffprobe` on
 `PATH`.
 
 In a browser there is no Finder panel to call, so the page offers a path box and its own

@@ -13,8 +13,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 OUT="Bookbind.app/Contents/MacOS/Bookbind"
-TMP="build/tmp"
-mkdir -p "$TMP"
+TMP=$(mktemp -d build/.window.XXXXXXXX)
+trap 'rm -rf "$TMP"' EXIT
 SDK=$(xcrun --sdk macosx --show-sdk-path)
 
 for arch in arm64 x86_64; do
@@ -25,10 +25,17 @@ for arch in arm64 x86_64; do
     -o "$TMP/Bookbind-$arch" build/window.swift
 done
 
-lipo -create -output "$OUT" "$TMP/Bookbind-arm64" "$TMP/Bookbind-x86_64"
-chmod +x "$OUT"
-rm -rf "$TMP"
-
-echo
+# Stage the whole bundle, sign the exact resource set, then publish only verified files.
+# Signing just the executable can pass as a loose Mach-O but fail inside its .app.
+ditto Bookbind.app "$TMP/Bookbind.app"
+STAGED="$TMP/Bookbind.app/Contents/MacOS/Bookbind"
+lipo -create -output "$STAGED" "$TMP/Bookbind-arm64" "$TMP/Bookbind-x86_64"
+chmod +x "$STAGED"
+for arch in arm64 x86_64; do lipo -archs "$STAGED" | grep -qw "$arch"; done
+codesign --force --sign - "$TMP/Bookbind.app"
+codesign --verify --deep --strict --all-architectures "$TMP/Bookbind.app"
+mkdir -p Bookbind.app/Contents/_CodeSignature
+cp -p "$TMP/Bookbind.app/Contents/_CodeSignature/CodeResources" Bookbind.app/Contents/_CodeSignature/CodeResources
+mv -f "$STAGED" "$OUT"
+codesign --verify --deep --strict --all-architectures Bookbind.app
 file "$OUT"
-ls -l "$OUT"

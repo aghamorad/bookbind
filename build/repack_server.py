@@ -20,6 +20,8 @@ The Python that runs this must have the same minor version as the frozen build.
 import argparse
 import marshal
 import os
+import sys
+import tempfile
 import struct
 import zlib
 
@@ -56,6 +58,12 @@ def main():
 
     data = open(args.source, "rb").read()
     pos, pkg_len, toc_len, pyver, toc_start, entries, arch = read_entries(data)
+    if pyver != sys.version_info.major*100+sys.version_info.minor:
+        raise SystemExit("Frozen interpreter version %s differs from this Python; cannot safely replace bytecode." % pyver)
+    if len([e for e in entries if e["name"]=="app" and e["typ"]=="s" and e["flag"]])!=1:
+        raise SystemExit("Expected exactly one compressed app entry.")
+    if os.path.lexists(args.out):
+        raise SystemExit("Output already exists; choose an unused staging path.")
     if arch < 0 or data[arch:arch + 2] != b"\x78\xda":
         raise SystemExit("could not find the archive start")
     prefix = data[:arch]
@@ -107,8 +115,9 @@ def main():
 
     if len(out) < len(data):
         out += b"\0" * (len(data) - len(out))
-    open(args.out, "wb").write(out)
-    os.chmod(args.out, 0o755)
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(args.out)),prefix=".bookbind-build-") as f:
+        f.write(out); f.flush(); os.fchmod(f.fileno(),0o755); os.fsync(f.fileno())
+        os.link(f.name,args.out)  # Atomic no-replace publication on the build volume.
     print("wrote %s (%d bytes, app %d bytes)" % (args.out, len(out), len(blob)))
 
 

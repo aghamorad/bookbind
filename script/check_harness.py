@@ -24,7 +24,7 @@ def main() -> int:
     except SyntaxError as exc:
         check(False, f"app.py syntax error: {exc}")
 
-    check("def is_allowed_update_url" in app_py and "missing SHA256SUMS.txt" in app_py,
+    check("def is_allowed_update_url" in app_py and "SHA256SUMS.txt" in app_py and "_inspect_archive" in app_py,
           "app.py enforces fail-closed SHA256SUMS.txt & GitHub HTTPS host check")
 
     html = (ROOT / "static/index.html").read_text(encoding="utf-8")

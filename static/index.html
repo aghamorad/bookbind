@@ -386,10 +386,29 @@ const nat = (a, b) => {
   return 0;
 };
 
-function api(path, body) {
-  return fetch(path, body ? {method:'POST', headers:{'Content-Type':'application/json'},
-                            body: JSON.stringify(body)} : undefined)
-    .then(r => r.json().then(j => ({ok: r.ok, ...j})));
+const sessionKey = 'bookbind-session-v1';
+let session = new URLSearchParams(location.hash.slice(1)).get('session');
+try {
+  if (session) sessionStorage.setItem(sessionKey, session);
+  else session = sessionStorage.getItem(sessionKey);
+} catch (_) { /* reload may require opening the private link again */ }
+if (location.hash) history.replaceState(null, '', location.pathname + location.search);
+async function api(path, body) {
+  const write = body !== undefined;
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), write ? 240000 : 60000);
+  try {
+    const r = await fetch(path, {method:write?'POST':'GET', redirect:'error',
+      credentials:'omit',referrerPolicy:'no-referrer',signal:abort.signal,
+      headers:{'X-Bookbind-Session':session || '', ...(write ? {'Content-Type':'application/json'}:{})},
+      ...(write ? {body:JSON.stringify(body)}:{})});
+    const j = await r.json();
+    if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error();
+    if (!r.ok) return {...j,ok:false,error:j.error || j.message || 'Bookbind could not complete the request.'};
+    return {...j,ok:j.ok !== false};
+  } catch (_) {
+    return {ok:false,error:write?'The reply did not arrive. Check Jobs before trying again.':'Bookbind could not reply. Reopen the current session if this persists.'};
+  } finally { clearTimeout(timer); }
 }
 
 /* ---------- talking to the app ----------
@@ -1082,7 +1101,7 @@ const newer = (a, b) => {                    // is a a later number than b?
 // The stamp lives in the footer, below this script, so the check waits for the
 // whole document rather than looking for an element that is not there yet.
 document.addEventListener('DOMContentLoaded', () => {
-  checkVersion();
+  checkVersion(false);
   // The app hands us ?folder=… when it was given a folder to open on, which is
   // the same thing as the person having picked that folder by hand.
   poll(true);
@@ -1090,77 +1109,36 @@ document.addEventListener('DOMContentLoaded', () => {
   if (f) { setFolder(f); scan(); }
 });
 
-async function runInAppUpdate(latestVer, fallbackUrl) {
-  const bar = $('updatebar');
-  const msg = $('updatemsg');
-  const btn = $('updatebtn');
-  if (btn) { btn.disabled = true; btn.textContent = 'Updating…'; }
-  if (msg) msg.textContent = `Downloading and verifying Bookbind v${latestVer}… Bookbind will reopen automatically.`;
-  try {
-    const res = await fetch('/api/update/install', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: '{}'
-    });
-    const data = await res.json();
-    if (data.ok && data.restarting) {
-      if (msg) msg.textContent = data.message || 'Update ready. Reopening Bookbind…';
-      return;
-    }
-    if (msg) msg.textContent = data.message || 'Could not update automatically.';
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = 'Retry Update';
-    }
-    if (data.fallbackUrl && !data.ok) {
-      const link = document.createElement('a');
-      link.href = data.fallbackUrl;
-      link.target = '_blank';
-      link.rel = 'noopener';
-      link.textContent = ' Open release page';
-      link.style.marginLeft = '8px';
-      if (msg && !msg.querySelector('a')) msg.appendChild(link);
-    }
-  } catch (e) {
-    if (msg) msg.textContent = 'Update did not finish right now. Your installed Bookbind was not touched.';
-    if (btn) { btn.disabled = false; btn.textContent = 'Update & Install'; }
-  }
-}
-
-async function checkVersion() {
-  const stamp = $('version');
+async function checkVersion(online = true) {
+  const stamp = $('version'), bar=$('updatebar'),msg=$('updatemsg'),btn=$('updatebtn'),later=$('updatelater');
   if (!stamp) return;
-  const info = await api('/api/update/check');
-  if (!info || info.error && !info.currentVersion) return;
-  const ver = info.currentVersion || '';
-  if (!ver) return;
-  stamp.textContent = 'v' + ver;
-  stamp.title = 'Click to check for Bookbind updates.';
-  stamp.hidden = false;
-  stamp.onclick = () => {
-    if (info.updateAvailable) runInAppUpdate(info.latestVersion, info.releaseUrl);
-    else checkVersion();
-  };
-  if (info.updateAvailable && info.latestVersion) {
-    stamp.textContent = `Update to v${info.latestVersion}`;
-    stamp.classList.add('out');
-    stamp.title = `Bookbind v${info.latestVersion} is ready. Click to download, verify, and install automatically.`;
-    const bar = $('updatebar');
-    const msg = $('updatemsg');
-    const btn = $('updatebtn');
-    const later = $('updatelater');
-    if (bar && msg && btn) {
-      msg.textContent = `Bookbind v${info.latestVersion} is ready (you are on v${ver}).`;
-      btn.onclick = () => runInAppUpdate(info.latestVersion, info.releaseUrl);
-      if (later) later.onclick = () => { bar.style.display = 'none'; };
-      bar.style.display = 'flex';
-    }
+  stamp.hidden=false;
+  stamp.onclick=() => checkVersion(true);
+  stamp.disabled=true;
+  const info=await api(online ? '/api/update/check':'/api/version');
+  stamp.disabled=false;
+  if (!info.ok || info.error) {
+    stamp.textContent='Version check unavailable · Retry';
+    stamp.title=info.error || 'Click to check again'; return;
   }
+  stamp.textContent='v'+(info.currentVersion || info.version);
+  stamp.title='Check for Bookbind updates';
+  if (!online) return;
+  bar.style.display='flex'; later.onclick=()=>{bar.style.display='none';};
+  btn.hidden=!info.updateAvailable;
+  if (!info.updateAvailable) {msg.textContent='This copy is up to date.';return;}
+  msg.textContent='Bookbind v'+info.latestVersion+' is available. Download its verified archive?';
+  btn.textContent='Download archive'; btn.disabled=false;
+  btn.onclick=async()=>{
+    btn.disabled=true;msg.textContent='Verifying the archive…';
+    const result=await api('/api/update/install',{reviewId:info.reviewId});
+    msg.textContent=result.message || result.error;btn.hidden=true;
+  };
 }
 </script>
 <div id="updatebar" style="display:none;position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:90;background:var(--surface,#fff);color:var(--ink,#111);border:1px solid rgba(128,128,128,.28);border-radius:14px;padding:10px 14px;box-shadow:0 10px 28px rgba(0,0,0,.22);align-items:center;gap:10px;max-width:92vw;font-size:13px;">
   <span id="updatemsg" style="font-weight:600;"></span>
-  <button id="updatebtn" type="button" style="background:#b94a2c;color:#fff;border:none;border-radius:999px;padding:7px 14px;font-weight:700;cursor:pointer;min-height:36px;">Update &amp; Install</button>
+  <button id="updatebtn" type="button" style="background:#b94a2c;color:#fff;border:none;border-radius:999px;padding:7px 14px;font-weight:700;cursor:pointer;min-height:36px;">Download archive</button>
   <button id="updatelater" type="button" style="background:transparent;color:inherit;border:1px solid rgba(128,128,128,.35);border-radius:999px;padding:7px 12px;cursor:pointer;min-height:36px;">Later</button>
 </div>
 <footer class="credit">

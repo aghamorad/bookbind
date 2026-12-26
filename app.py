@@ -13,9 +13,7 @@ import platform
 import plistlib
 import queue
 import re
-import shlex
 import shutil
-import signal
 import ssl
 import subprocess
 import tempfile
@@ -31,10 +29,12 @@ STATIC = os.path.join(HERE, "static")
 PORT = int(os.environ.get("BOOKBIND_PORT") or 8765)
 ORIG = "_originals"
 REPO = "aghamorad/bookbind"
+SESSION = os.environ.get("BOOKBIND_SESSION") or os.urandom(32).hex()
+START_PROOF = hashlib.sha256(("Bookbind readiness:" + SESSION).encode()).hexdigest()
 
 # What a bare checkout reports. A released .app carries an Info.plist and that
 # number wins, because it is the one this copy was actually cut at.
-VERSION = "1.5.4"
+VERSION = "1.5.5"
 
 
 def version():
@@ -46,9 +46,15 @@ def version():
     beside it in a release, and inside the .app in a checkout. A copy with no
     plist anywhere is the bare source, and the constant above is its answer.
     """
-    for candidate in (os.path.join(HERE, os.pardir, "Info.plist"),
-                      os.path.join(HERE, "Info.plist"),
-                      os.path.join(HERE, "Bookbind.app", "Contents", "Info.plist")):
+    candidates = []
+    current = HERE
+    for _ in range(6):
+        if current.endswith(".app"):
+            candidates.append(os.path.join(current,"Contents","Info.plist"))
+            break
+        current=os.path.dirname(current)
+    candidates.append(os.path.join(HERE,"Bookbind.app","Contents","Info.plist"))
+    for candidate in candidates:
         try:
             with open(candidate, "rb") as fh:
                 found = plistlib.load(fh).get("CFBundleShortVersionString")
@@ -59,299 +65,127 @@ def version():
     return VERSION
 
 
-def _version_tuple(raw):
-    cleaned = str(raw or "").strip().lstrip("vV")
-    out = []
-    for part in cleaned.split("."):
-        m = re.match(r"(\d+)", part)
-        out.append(int(m.group(1)) if m else 0)
-    return tuple(out)
-
+_STABLE = r"(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}"
+_RELEASES = "https://github.com/" + REPO + "/releases"
+_REVIEWS = {}
+_REVIEW_LOCK = threading.Lock()
+MAX_ARCHIVE = 650 * 1024 * 1024
 
 def is_newer_version(remote, local):
-    a, b = _version_tuple(remote), _version_tuple(local)
-    n = max(len(a), len(b))
-    a = a + (0,) * (n - len(a))
-    b = b + (0,) * (n - len(b))
-    return a > b
-
+    a, b = [str(x).removeprefix("v") for x in (remote,local)]
+    return bool(re.fullmatch(_STABLE,a) and re.fullmatch(_STABLE,b)
+                and tuple(map(int,a.split("."))) > tuple(map(int,b.split("."))))
 
 def parse_sha256sums(text, asset_name):
-    for raw in str(text or "").replace("\r\n", "\n").split("\n"):
-        parts = raw.strip().split()
-        if len(parts) < 2:
-            continue
-        digest = parts[0].strip().lower()
-        fname = parts[-1].strip().lstrip("*")
-        if len(digest) == 64 and (
-            fname.lower() == asset_name.lower()
-            or os.path.basename(fname).lower() == asset_name.lower()
-        ):
-            return digest
-    return None
-
-
-def select_macos_asset(assets, machine=None):
-    arch = (machine or platform.machine() or "").lower()
-    is_arm = arch in ("arm64", "aarch64")
-    silicon = intel = universal = generic = None
-    sums_url = None
-    for a in assets or []:
-        name = str(a.get("name") or "")
-        url = str(a.get("browser_download_url") or "")
-        if not name or not url:
-            continue
-        low = name.lower()
-        if low in ("sha256sums.txt", "checksums.txt"):
-            sums_url = url
-        elif low.endswith(".zip"):
-            if "silicon" in low or "arm64" in low:
-                silicon = (name, url)
-            elif "intel" in low or "x86_64" in low:
-                intel = (name, url)
-            elif "universal" in low:
-                universal = (name, url)
-            elif "macos" in low:
-                generic = (name, url)
-    chosen = (silicon or universal or generic) if is_arm else (intel or universal or generic)
-    if not chosen:
-        return None, None, sums_url
-    return chosen[0], chosen[1], sums_url
-
-
-def find_running_app_bundle():
-    """Return the enclosing Bookbind.app path when running inside a packaged .app."""
-    cur = os.path.abspath(HERE)
-    for _ in range(5):
-        if cur.endswith(".app") and os.path.isdir(cur):
-            return cur
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            break
-        cur = parent
-    default_app = "/Applications/Bookbind.app"
-    if os.path.isdir(default_app):
-        return default_app
-    return None
-
-
-def check_self_update():
-    cur = version()
-    fallback_url = f"https://github.com/{REPO}/releases/latest"
-    req = urllib.request.Request(
-        f"https://api.github.com/repos/{REPO}/releases/latest",
-        headers={"Accept": "application/vnd.github+json", "User-Agent": f"Bookbind/{cur}"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=9, context=ssl.create_default_context()) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        latest = str(data.get("tag_name") or "").strip().lstrip("vV")
-        asset_name, dl_url, sums_url = select_macos_asset(data.get("assets") or [])
-        avail = bool(latest and dl_url and is_newer_version(latest, cur))
-        app_bundle = find_running_app_bundle()
-        writable = bool(app_bundle and os.access(os.path.dirname(app_bundle), os.W_OK))
-        return {
-            "updateAvailable": avail,
-            "currentVersion": cur,
-            "latestVersion": latest or cur,
-            "assetName": asset_name,
-            "downloadUrl": dl_url,
-            "checksumsUrl": sums_url,
-            "releaseUrl": data.get("html_url") or fallback_url,
-            "canSelfReplace": writable,
-        }
-    except Exception as exc:
-        fb = _check_self_update_via_redirect(cur, fallback_url)
-        if fb is not None:
-            return fb
-        return {
-            "updateAvailable": False,
-            "currentVersion": cur,
-            "latestVersion": cur,
-            "releaseUrl": fallback_url,
-            "canSelfReplace": False,
-            "error": str(exc),
-        }
-
-
-def _check_self_update_via_redirect(cur, fallback_url):
-    """Zero-API-quota fallback when api.github.com returns 403/429."""
-    try:
-        head_req = urllib.request.Request(
-            fallback_url,
-            method="HEAD",
-            headers={"User-Agent": f"Bookbind/{cur}"},
-        )
-        with urllib.request.urlopen(head_req, timeout=9, context=ssl.create_default_context()) as resp:
-            final_url = resp.geturl()
-        if "/releases/tag/" not in final_url:
-            return None
-        tag = final_url.rsplit("/releases/tag/", 1)[-1].split("?")[0].strip("/")
-        latest = tag.lstrip("vV")
-        if not latest:
-            return None
-        sums_url = f"https://github.com/{REPO}/releases/download/{tag}/SHA256SUMS.txt"
-        assets = [{"name": "SHA256SUMS.txt", "browser_download_url": sums_url}]
-        sums_req = urllib.request.Request(sums_url, headers={"User-Agent": f"Bookbind/{cur}"})
-        with urllib.request.urlopen(sums_req, timeout=9, context=ssl.create_default_context()) as sresp:
-            if sresp.status != 200:
-                return None
-            sums_text = sresp.read().decode("utf-8", errors="replace")
-        for line in sums_text.splitlines():
-            parts = line.strip().split()
-            if len(parts) >= 2:
-                fname = parts[-1].lstrip("*")
-                assets.append({
-                    "name": fname,
-                    "browser_download_url": f"https://github.com/{REPO}/releases/download/{tag}/{fname}",
-                })
-        asset_name, dl_url, parsed_sums = select_macos_asset(assets)
-        avail = bool(dl_url and is_newer_version(latest, cur))
-        app_bundle = find_running_app_bundle()
-        writable = bool(app_bundle and os.access(os.path.dirname(app_bundle), os.W_OK))
-        return {
-            "updateAvailable": avail,
-            "currentVersion": cur,
-            "latestVersion": latest,
-            "assetName": asset_name,
-            "downloadUrl": dl_url,
-            "checksumsUrl": parsed_sums,
-            "releaseUrl": final_url,
-            "canSelfReplace": writable,
-        }
-    except Exception:
+    if not re.fullmatch(r"[a-zA-Z0-9._-]+", asset_name):
         return None
-
+    rows = [r.split() for r in str(text).splitlines()]
+    hits = [r[0] for r in rows if len(r)==2 and r[1].removeprefix("*")==asset_name]
+    return hits[0].lower() if len(hits)==1 and re.fullmatch("[a-fA-F0-9]{64}",hits[0]) else None
 
 def is_allowed_update_url(url):
-    from urllib.parse import urlparse
+    return bool(re.fullmatch(re.escape(_RELEASES) + r"/download/v" + _STABLE
+        + r"/(?:Bookbind-" + _STABLE + r"-macos(?:-(?:silicon|intel))?\.zip|SHA256SUMS\.txt)", str(url)))
+
+def select_macos_asset(assets, machine=None, tag=None):
+    arch = {"arm64":"silicon","aarch64":"silicon","x86_64":"intel","amd64":"intel"}.get((machine or platform.machine()).lower())
+    if not arch or not re.fullmatch("v"+_STABLE,str(tag)): return None,None,None
+    base = _RELEASES+"/download/"+tag+"/"
+    def exact(name):
+        urls = [x.get("browser_download_url") for x in assets if isinstance(x,dict) and x.get("name")==name]
+        return urls[0] if urls==[base+name] else None
+    name = f"Bookbind-{tag[1:]}-macos-{arch}.zip"
+    return (name,exact(name),exact("SHA256SUMS.txt")) if exact(name) else (None,None,None)
+
+def _release_fetch(url, limit, sink=None, method="GET"):
+    """Permit only owner metadata or a pinned download start, and bounded trusted redirects."""
+    api="https://api.github.com/repos/"+REPO+"/releases/latest"
+    latest=_RELEASES+"/latest"
+    if url not in (latest,api) and not is_allowed_update_url(url):
+        raise ValueError("Unexpected release URL.")
+    class Redirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self,req,fp,code,msg,headers,newurl):
+            u=urllib.parse.urlsplit(newurl)
+            ok=(url==latest and re.fullmatch(re.escape(_RELEASES)+"/tag/v"+_STABLE,newurl)) or (
+                is_allowed_update_url(url) and u.scheme=="https" and u.netloc in
+                ("objects.githubusercontent.com","release-assets.githubusercontent.com") and not u.fragment)
+            if not ok: raise ValueError("Unexpected release redirect.")
+            return super().redirect_request(req,fp,code,msg,headers,newurl)
+    opener=urllib.request.build_opener(urllib.request.HTTPSHandler(context=trusting_context()),Redirect())
+    req=urllib.request.Request(url,method=method,headers={"User-Agent":"Bookbind","Accept":"application/vnd.github+json" if url==api else "*/*"})
+    with opener.open(req,timeout=30) as resp:
+        if resp.status!=200: raise ValueError("Release host returned an error.")
+        if method=="HEAD": return resp.geturl()
+        total=0; result=bytearray(); digest=hashlib.sha256()
+        while True:
+            data=resp.read(min(1024*1024,limit-total+1))
+            if not data: break
+            total+=len(data)
+            if total>limit: raise ValueError("Release download exceeded the size limit.")
+            if sink: sink.write(data); digest.update(data)
+            else: result.extend(data)
+        return digest.hexdigest() if sink else bytes(result)
+
+def check_self_update():
+    cur=version(); base={"currentVersion":cur,"latestVersion":cur,"updateAvailable":False,"canSelfReplace":False,"releaseUrl":_RELEASES+"/latest"}
     try:
-        parsed = urlparse(str(url or ""))
-        host = (parsed.hostname or "").lower()
-        return parsed.scheme.lower() == "https" and host in (
-            "github.com",
-            "objects.githubusercontent.com",
-            "release-assets.githubusercontent.com",
-        )
+        try:
+            data=json.loads(_release_fetch("https://api.github.com/repos/"+REPO+"/releases/latest",1024*1024))
+        except (OSError,ValueError):
+            url=_release_fetch(_RELEASES+"/latest",0,method="HEAD")
+            if not re.fullmatch(re.escape(_RELEASES)+"/tag/v"+_STABLE,url): raise ValueError("Unknown release.")
+            tag=url.rsplit("/",1)[1]
+            data={"tag_name":tag,"assets":[{"name":n,"browser_download_url":_RELEASES+"/download/"+tag+"/"+n}
+                for n in ("SHA256SUMS.txt",f"Bookbind-{tag[1:]}-macos-silicon.zip",f"Bookbind-{tag[1:]}-macos-intel.zip")]}
+        tag=data.get("tag_name","")
+        if data.get("draft") or data.get("prerelease") or not re.fullmatch("v"+_STABLE,tag): raise ValueError("No stable release.")
+        base.update(latestVersion=tag[1:], releaseUrl=_RELEASES+"/tag/"+tag)
+        if not is_newer_version(tag,cur): return base
+        name,url,sums=select_macos_asset(data.get("assets",[]),tag=tag)
+        if not url or not sums: raise ValueError("Missing supported archive or SHA256SUMS.txt.")
+        digest=parse_sha256sums(_release_fetch(sums,256*1024).decode(),name)
+        if not digest: raise ValueError("Missing or ambiguous checksum for this Mac.")
+        ticket=uuid.uuid4().hex
+        with _REVIEW_LOCK:
+            _REVIEWS.clear()
+            _REVIEWS[ticket]=(name,url,digest,tag,time.monotonic()+900)
+        return dict(base,updateAvailable=True,assetName=name,reviewId=ticket)
     except Exception:
-        return False
+        return dict(base,error="Could not verify the current release. Your installed app is unchanged.")
 
+def _inspect_archive(path,tag):
+    import zipfile
+    with zipfile.ZipFile(path) as z:
+        info=z.getinfo("Bookbind.app/Contents/Info.plist")
+        exe="Bookbind.app/Contents/MacOS/Bookbind"
+        names=z.namelist()
+        if info.file_size>1024*1024 or len(names)!=len(set(names)) or exe not in names:
+            raise ValueError("Unexpected app archive.")
+        for n in names:
+            if not n.startswith("Bookbind.app/") or ".." in n.split("/") or "\\" in n:
+                raise ValueError("Unexpected package entry.")
+        with z.open(info) as f: p=plistlib.loads(f.read(1024*1024+1))
+        if (p.get("CFBundleIdentifier"),p.get("CFBundleExecutable"),p.get("CFBundleShortVersionString")) != ("local.morad.bookbind","Bookbind",tag[1:]):
+            raise ValueError("App identity or version differs from the reviewed release.")
 
-def install_self_update():
-    info = check_self_update()
-    if not info.get("updateAvailable"):
-        return True, False, f"Bookbind v{info.get('currentVersion')} is already up to date.", info.get("releaseUrl")
-    dl_url = info.get("downloadUrl")
-    asset_name = info.get("assetName")
-    sums_url = info.get("checksumsUrl")
-    if not dl_url or not asset_name:
-        return False, False, "No macOS app package was attached to this release.", info.get("releaseUrl")
-    if not is_allowed_update_url(dl_url):
-        return False, False, "Update download link is not from an official GitHub HTTPS host; update aborted.", info.get("releaseUrl")
-    if not sums_url or not is_allowed_update_url(sums_url):
-        return False, False, "This release is missing SHA256SUMS.txt; refusing to install an unverified update.", info.get("releaseUrl")
-
-    target_app = find_running_app_bundle()
-    if not target_app or not os.access(os.path.dirname(target_app), os.W_OK):
-        return False, False, "Move Bookbind.app into Applications first to update automatically.", info.get("releaseUrl")
-
-    stage_dir = tempfile.mkdtemp(prefix="Bookbind-Update-")
-    zip_path = os.path.join(stage_dir, asset_name)
-    extract_dir = os.path.join(stage_dir, "extracted")
-    os.makedirs(extract_dir, exist_ok=True)
-    ctx = ssl.create_default_context()
+def install_self_update(review_id=None):
+    with _REVIEW_LOCK:
+        reviewed=_REVIEWS.pop(review_id,None) if isinstance(review_id,str) else None
+    if not reviewed or reviewed[-1]<time.monotonic():
+        return False,False,"Check for updates again before downloading.",None
+    name,url,digest,tag,_=reviewed; folder=None
     try:
-        req = urllib.request.Request(dl_url, headers={"User-Agent": f"Bookbind/{version()}"})
-        with urllib.request.urlopen(req, timeout=240, context=ctx) as resp, open(zip_path, "wb") as out:
-            shutil.copyfileobj(resp, out, length=1024 * 1024)
+        folder=tempfile.mkdtemp(prefix="Bookbind Update ",dir=os.path.expanduser("~/Downloads"))
+        target=os.path.join(folder,name)
+        with open(target,"xb") as f: actual=_release_fetch(url,MAX_ARCHIVE,sink=f)
+        if actual!=digest: raise ValueError("The archive does not match the reviewed checksum.")
+        _inspect_archive(target,tag)
+        subprocess.run(["/usr/bin/xattr","-w","com.apple.quarantine",f"0083;{int(time.time()):x};Bookbind;{uuid.uuid4()}",target],check=True,capture_output=True,timeout=10)
+        return True,False,"Verified archive saved in Downloads/"+os.path.basename(folder)+". Open it in Finder when ready. Your installed app has not changed.",None
+    except Exception:
+        if folder: shutil.rmtree(folder,ignore_errors=True)
+        return False,False,"Could not verify and save this update. Nothing was installed.",_RELEASES+"/tag/"+tag
 
-        sreq = urllib.request.Request(sums_url, headers={"User-Agent": f"Bookbind/{version()}"})
-        with urllib.request.urlopen(sreq, timeout=20, context=ctx) as sresp:
-            expected = parse_sha256sums(sresp.read().decode("utf-8", "replace"), asset_name)
-        if not expected:
-            shutil.rmtree(stage_dir, ignore_errors=True)
-            return False, False, "Could not verify SHA-256 checksum from release; update aborted safely.", info.get("releaseUrl")
-        h = hashlib.sha256()
-        with open(zip_path, "rb") as fh:
-            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                h.update(chunk)
-        if h.hexdigest().lower() != expected.lower():
-            shutil.rmtree(stage_dir, ignore_errors=True)
-            return False, False, "Downloaded update failed SHA-256 verification and was discarded.", info.get("releaseUrl")
-
-        res = subprocess.run(["/usr/bin/ditto", "-x", "-k", zip_path, extract_dir], capture_output=True, text=True, timeout=90)
-        if res.returncode != 0:
-            shutil.rmtree(stage_dir, ignore_errors=True)
-            return False, False, "Downloaded archive could not be unpacked.", info.get("releaseUrl")
-
-        new_app = None
-        for entry in os.listdir(extract_dir):
-            if entry.endswith(".app"):
-                cand = os.path.join(extract_dir, entry)
-                if os.path.isfile(os.path.join(cand, "Contents", "MacOS", "Bookbind")):
-                    new_app = cand
-                    break
-        if not new_app:
-            shutil.rmtree(stage_dir, ignore_errors=True)
-            return False, False, "Downloaded archive did not contain a valid Bookbind.app.", info.get("releaseUrl")
-
-        subprocess.run(["/usr/bin/xattr", "-dr", "com.apple.quarantine", new_app], capture_output=True, timeout=15)
-
-        parent_pid = os.environ.get("BOOKBIND_PARENT") or ""
-        my_pid = str(os.getpid())
-        backup_app = os.path.join(os.path.dirname(target_app), f".Bookbind-backup-{uuid.uuid4().hex[:8]}.app")
-        script_path = os.path.join(stage_dir, "apply-update.sh")
-        script = f"""#!/bin/sh
-MY_PID={shlex.quote(my_pid)}
-PARENT_PID={shlex.quote(parent_pid)}
-TARGET={shlex.quote(target_app)}
-BACKUP={shlex.quote(backup_app)}
-NEWAPP={shlex.quote(new_app)}
-STAGE={shlex.quote(stage_dir)}
-i=0
-while [ $i -lt 40 ]; do
-  alive=0
-  if [ -n "$PARENT_PID" ] && kill -0 "$PARENT_PID" 2>/dev/null; then alive=1; fi
-  if kill -0 "$MY_PID" 2>/dev/null; then alive=1; fi
-  [ "$alive" -eq 0 ] && break
-  sleep 0.25
-  i=$((i+1))
-done
-mv "$TARGET" "$BACKUP" || exit 1
-if mv "$NEWAPP" "$TARGET"; then
-  mv "$BACKUP" "$HOME/.Trash/Bookbind-replaced-$(date +%s).app" 2>/dev/null || true
-  open "$TARGET"
-else
-  mv "$BACKUP" "$TARGET"
-fi
-rm -rf "$STAGE"
-"""
-        with open(script_path, "w", encoding="utf-8") as fh:
-            fh.write(script)
-        os.chmod(script_path, 0o755)
-
-        subprocess.Popen(
-            ["/bin/sh", script_path],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-
-        def _shutdown():
-            time.sleep(0.6)
-            if parent_pid.isdigit():
-                try:
-                    os.kill(int(parent_pid), signal.SIGTERM)
-                except OSError:
-                    pass
-            os._exit(0)
-
-        threading.Thread(target=_shutdown, daemon=True).start()
-        return True, True, f"Bookbind v{info['latestVersion']} downloaded and verified. Reopening now…", None
-    except Exception as exc:
-        shutil.rmtree(stage_dir, ignore_errors=True)
-        return False, False, f"Update did not finish: {exc}", info.get("releaseUrl")
 
 AUDIO_EXT = {".mp3", ".m4a", ".m4b", ".aac", ".flac", ".opus", ".wav", ".ogg", ".wma"}
 AAC_EXT = {".m4a", ".m4b", ".aac"}
@@ -1249,10 +1083,27 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(blob)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy","no-referrer")
+        self.send_header("X-Content-Type-Options","nosniff")
+        self.send_header("Content-Security-Policy","frame-ancestors 'none'; base-uri 'none'; object-src 'none'; connect-src 'self'; form-action 'none'")
         self.end_headers()
         self.wfile.write(blob)
 
+    def _trusted(self, api=True):
+        port=self.server.server_port
+        if self.headers.get_all("Host") not in ([f"localhost:{port}"],[f"127.0.0.1:{port}"]):
+            return False
+        origin=self.headers.get_all("Origin")
+        if origin is not None and origin!=["http://"+self.headers["Host"]]: return False
+        if self.headers.get("Sec-Fetch-Site","") in ("cross-site","same-site"): return False
+        return not api or self.headers.get_all("X-Bookbind-Session")==[SESSION]
+
     def do_GET(self):
+        path=urllib.parse.urlsplit(self.path).path
+        if not self._trusted(api=path.startswith("/api/")):
+            return self._send(403,{"error":"Open the link from the current Bookbind session."})
+        if path=="/ready":
+            return self._send(200,{"proof":START_PROOF,"pid":os.getpid()})
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
 
@@ -1387,31 +1238,35 @@ class Handler(BaseHTTPRequestHandler):
 
         return self._send(404, {"error": "not found"})
 
-    def _is_trusted_post(self):
-        host = (self.headers.get("Host") or "").split(":")[0].lower()
-        if host not in ("127.0.0.1", "localhost", "[::1]", ""):
-            return False
-        if (self.headers.get("Sec-Fetch-Site") or "").lower() == "cross-site":
-            return False
-        origin = (self.headers.get("Origin") or "").strip()
-        if origin and origin != "null":
-            try:
-                ohost = (urllib.parse.urlparse(origin).hostname or "").lower()
-                if ohost not in ("127.0.0.1", "localhost", "::1"):
-                    return False
-            except Exception:
-                return False
-        return True
-
     def do_POST(self):
-        if not self._is_trusted_post():
-            return self._send(403, {"error": "cross-site request blocked"})
-        u = urllib.parse.urlparse(self.path)
-        n = int(self.headers.get("Content-Length") or 0)
+        if not self._trusted():
+            return self._send(403,{"error":"This request is not from this Bookbind session."})
+        if self.headers.get_content_type()!="application/json":
+            return self._send(415,{"error":"Expected a JSON request."})
+        u=urllib.parse.urlparse(self.path)
         try:
-            body = json.loads(self.rfile.read(n) or b"{}")
-        except Exception:
-            return self._send(400, {"error": "bad request body"})
+            sizes=self.headers.get_all("Content-Length",[])
+            if self.headers.get("Transfer-Encoding") or len(sizes)!=1 or not re.fullmatch("[0-9]{1,10}",sizes[0]):
+                raise ValueError
+            n=int(sizes[0])
+            if not 0<n<=2*1024*1024: return self._send(413,{"error":"Request size is outside the limit."})
+            self.connection.settimeout(8)
+            body=json.loads(self.rfile.read(n))
+            if not isinstance(body,dict): raise ValueError
+        except (ValueError,OSError):
+            return self._send(400,{"error":"Invalid request body."})
+
+        strings=("folder","author","title","year","narrator","cover","order","id","reviewId","path")
+        arrays=("files","paths")
+        if (any(body.get(k) is not None and not isinstance(body[k],str) for k in strings)
+            or any(body.get(k) is not None and (not isinstance(body[k],list)
+                or not all(isinstance(v,str) for v in body[k])) for k in arrays)
+            or (body.get("bitrate") is not None and not isinstance(body["bitrate"],(str,int)))
+            or (body.get("titles") is not None and (not isinstance(body["titles"],dict)
+                or not all(isinstance(v,str) for v in body["titles"].values())))):
+            return self._send(400,{"error":"Unexpected field type in request."})
+        for key in ("author","title","year","narrator"):
+            if body.get(key) is None: body[key]=""
 
         if u.path == "/api/drop":
             # What a drop actually was. The page cannot see where a dropped file
@@ -1459,7 +1314,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200 if ok else 400, {"ok": ok, "message": msg})
 
         if u.path == "/api/update/install":
-            ok, restarting, msg, fallback = install_self_update()
+            ok, restarting, msg, fallback = install_self_update(body.get("reviewId"))
             return self._send(200 if ok else 400, {
                 "ok": ok,
                 "restarting": restarting,
@@ -1472,7 +1327,7 @@ class Handler(BaseHTTPRequestHandler):
             # which is what "show me that one" means for a single track.
             target = body.get("folder") or body.get("path") or ""
             if os.path.isdir(target):
-                subprocess.Popen(["open", target])
+                subprocess.Popen(["/usr/bin/open", "-R", os.path.abspath(target)])
                 return self._send(200, {"ok": True})
             if os.path.isfile(target):
                 subprocess.Popen(["open", "-R", target])
@@ -1503,7 +1358,8 @@ def follow_parent():
 if __name__ == "__main__":
     threading.Thread(target=follow_parent, daemon=True).start()
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    print(f"Bookbind -> http://127.0.0.1:{PORT}   (ctrl-c to stop)")
+    if not os.environ.get("BOOKBIND_PARENT"):
+        print(f"Open this private Bookbind link: http://127.0.0.1:{srv.server_port}/#session={SESSION}",flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
