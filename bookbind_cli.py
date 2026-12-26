@@ -67,37 +67,12 @@ def do_restore(folder):
         emit({"ok": False, "error": "no manifest in that folder -- nothing to undo"}, 1)
 
     path = manifests[0]
-    man = json.load(open(path, encoding="utf-8"))
-    base = os.path.dirname(path)
-    back = 0
-    for m in man.get("moved", []):
-        src, dst = os.path.join(base, m["to"]), os.path.join(base, m["from"])
-        if os.path.exists(src):
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            if os.path.exists(dst):
-                stem, ext = os.path.splitext(dst)
-                n = 2
-                while os.path.exists(f"{stem} ({n}){ext}"):
-                    n += 1
-                dst = f"{stem} ({n}){ext}"
-            import shutil
-            shutil.move(src, dst)
-            back += 1
-    out = os.path.join(base, man["output"])
-    removed = None
-    if os.path.exists(out):
-        removed = man["output"]
-        os.remove(out)
-    d = os.path.join(base, app.ORIG)
-    if os.path.isdir(d):
-        for dp, _, _ in os.walk(d, topdown=False):
-            try:
-                os.rmdir(dp)
-            except OSError:
-                pass
-    os.remove(path)
-    emit({"ok": True, "restored": back, "removed_output": removed,
-          "was": man.get("output"), "at": man.get("at")})
+    try:
+        count, name = app.restore_receipt(path)
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        emit({"ok": False, "error": str(e)}, 1)
+    emit({"ok": True, "restored": count, "removed_output": name,
+          "note": "The merged copy, if present, is retained in _originals."})
 
 
 def main():
@@ -136,7 +111,7 @@ def main():
 
     author, title = (args.author or "").strip(), (args.title or "").strip()
     year, narrator = (args.year or "").strip(), (args.narrator or "").strip()
-    cover = args.cover if args.cover != "none" else None
+    cover = args.cover if args.cover != "none" else False
 
     # Nothing named yet? Read the folder's name the way the window does -- it
     # only ever guesses a title and a year off the folder, never an author.
@@ -162,7 +137,7 @@ def main():
             top = hits[0]
             year = year or top["year"]
             narrator = narrator or top["narrator"]
-            if not cover and top["cover"]:
+            if cover is None and top["cover"]:
                 cover = top["cover"]
             human(f"catalogue: {top['title']} -- {top['author']}"
                   + (f", {top['year']}" if top["year"] else ""))
@@ -206,12 +181,14 @@ def main():
     human(f"binding {plan['n']} files, {plan['total_secs']/3600:.2f} h -> {plan['out_name']}")
     app.run_job(job)
 
+    moved = 0
+    if job.manifest and job.state == "done":
+        with open(job.manifest, encoding="utf-8") as fh:
+            moved = len(json.load(fh)["moved"])
     result = {"ok": job.state == "done", "state": job.state, "note": job.note,
               "output": plan["out_name"], "path": plan["out"],
               "chapters": plan["n_chapters"], "seconds": round(plan["total_secs"], 2),
-              "moved_to_originals": len(job.manifest and
-                                        json.load(open(job.manifest, encoding="utf-8"))["moved"]
-                                        or []) if job.manifest else 0,
+              "moved_to_originals": moved,
               "manifest": job.manifest,
               "checks": job.checks, "log": job.log,
               "elapsed": round((job.t1 or time.time()) - (job.t0 or time.time()), 1)}

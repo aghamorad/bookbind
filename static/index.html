@@ -602,9 +602,7 @@ function drawFiles() {
     </div>`).join('') + '</div>'
     + (list.some(elsewhere) ? `<p class="hint" style="margin-top:12px">Some of these
         were added from outside the folder, so they keep their own names in the list.
-        They still go into the book, and the originals are moved into
-        <b>_originals/elsewhere</b> inside that folder &mdash; nothing is deleted, and
-        <b>Put them back</b> on the job returns them.</p>` : '');
+        They still go into the book. Files outside this folder stay exactly where they are.</p>` : '');
 }
 
 function toggle(i, on) { list[i].on = on; drawFiles(); }
@@ -1032,8 +1030,8 @@ function renderJob(j) {
   const log = j.log.length ? `<pre>${esc(j.log.slice(-8).join('\n'))}</pre>` : '';
   const acts = [];
   if (running(j)) acts.push(`<button class="small" onclick="watch('${j.id}')">Progress</button>`);
-  if (j.state === 'done') acts.push(`<button class="small" onclick="revealFolder2(this.dataset.p)" data-p="${esc(j.out || j.folder)}">Show in Finder</button>`,
-                                    `<button class="small" onclick="restore('${j.id}')">Undo — put originals back</button>`);
+  if (j.state === 'done') acts.push(`<button class="small" onclick="revealFolder2(this.dataset.p)" data-p="${esc(j.out || j.folder)}">Show in Finder</button>`);
+  if (j.can_restore) acts.push(`<button class="small" onclick="restore('${j.id}')">Undo — put originals back</button>`);
   if (['queued','encoding','verifying'].includes(j.state))
     acts.push(`<button class="small" onclick="cancel('${j.id}')">Stop</button>`);
   return `<div class="job ${cls}">

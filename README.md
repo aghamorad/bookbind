@@ -86,20 +86,24 @@ app no arguments — so it says so rather than opening the wrong folder in silen
    boxes fill themselves in — and every box stays editable, including "no cover at all".
 3. **Bind.** It joins the files into one `.m4b`, with one chapter per source file, in the
    order the files should play (it understands that `2.mp3` comes before `10.mp3`, not
-   after). By default it **copies** the audio rather than re-recording it, so the sound is
-   exactly what you started with and cannot get worse.
+   after). It copies compatible AAC streams. Other sources are encoded to AAC; mixed tracks
+   are first decoded individually to a common 48 kHz lossless format (mono or stereo).
    A panel comes up the moment you press the button and stays for the life of the run:
    planning, a real progress bar with the time done out of the time total, then checking,
    then moving the originals aside — and when it lands, **Saved**, with the exact path the
    book was written to and a **Show in Finder** button. It can be sent to the background
    and brought back with **Progress** on the job in the list; closing it never stops a run.
 4. **Check.** Before touching your originals it inspects the new file: is it the same
-   length, does it have one chapter per file, do the very first and very last seconds
-   actually play, did the tags land, is the cover really inside it. If any answer is wrong
+   length, do chapter names and times match, does the complete audio stream
+   decode, did the author and title land, is any requested cover really inside it? If any answer is wrong
    it throws its own output away and tells you why. Your files stay put.
 5. **Tidy up.** The original files move into an `_originals` folder next to the new book —
    moved, never deleted. If you don't like the result, one click (**Undo**) puts them all
-   back and removes the merged file.
+   back. The merged book is moved aside into the job’s private recovery folder under
+   `_originals`, not deleted. Existing files are never replaced. Chapters added from
+   outside the folder are read but stay in place. If interrupted, use the same Undo
+   or run `bookbind_cli.py --restore FOLDER`; old receipts without file identities
+   require manual recovery.
 
 It accepts mp3, m4a, m4b, aac, flac, opus, wav, ogg and wma, and will mix formats within
 one book if it has to.
