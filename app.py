@@ -498,6 +498,7 @@ def build_plan(folder, author, title, year, narrator, cover_path, order_method="
     # every source must be readable before we commit to a long encode
     bad, total, params = [], 0.0, set()
     durs = {}
+    max_bitrate = 0
     for f in files:
         secs, br, sr, ch = probe(f)
         if not secs or secs <= 0:
@@ -506,35 +507,13 @@ def build_plan(folder, author, title, year, narrator, cover_path, order_method="
         total += secs
         durs[os.path.abspath(f)] = secs
         params.add((sr, ch))
+        max_bitrate = max(max_bitrate, br or 0)
     if bad:
         return None, ("these files could not be read: " + ", ".join(bad[:4])
                       + (f" (+{len(bad)-4} more)" if len(bad) > 4 else ""))
 
     ordered, how = (chosen, "you chose") if chosen else order_files(files, folder, order_method)
     ordered = [f for f in ordered if os.path.abspath(f) != os.path.abspath(out)]
-
-    # An M4A extension can mean ALAC as well as AAC. Concat-copy only
-    # streams whose actual AAC decoder parameters agree.
-    lossless = False
-    if exts <= AAC_EXT and len(params) == 1:
-        shapes = []
-        for f in ordered:
-            r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0",
-                                "-show_entries", "stream=codec_name,profile,sample_rate,channels,channel_layout,extradata_hash",
-                                "-show_data_hash", "sha256", "-of", "json", f], capture_output=True)
-            data = json.loads(r.stdout or b"{}").get("streams", [])
-            shapes.append(data[0] if r.returncode == 0 and data else {})
-        lossless = all(row.get("codec_name") == "aac" and row == shapes[0] for row in shapes)
-    normalize = len(ordered) > 1 and not lossless
-    channels = min(2, max(ch or 2 for sr,ch in params))
-    br = None
-    if not lossless:
-        if bitrate_kbps:
-            br = int(bitrate_kbps) * 1000
-        else:
-            brs = [b for b in (probe(f)[1] for f in ordered) if b]
-            br = max(brs) if brs else 64000
-        br = max(64000, min(br, 160000))
 
     skip_cover = cover_path is False
     if not cover_path and not skip_cover:
@@ -553,10 +532,20 @@ def build_plan(folder, author, title, year, narrator, cover_path, order_method="
     # .m4b must not flatten thirty named chapters into one. A title typed against
     # a file still wins for that file, since that is a decision, not a default.
     chapter_list, cur = [], 0.0
+    # Inspect eligible AAC stream parameters and chapter metadata together.
+    # Retain only the first stream shape, not a second list of all chapters.
+    lossless = exts <= AAC_EXT and len(params) == 1
+    first_shape = None
     for f in ordered:
         d = durs.get(os.path.abspath(f), 0.0)
         typed = titles.get(os.path.abspath(f))
-        subs = [] if typed else source_chapters(f)
+        if lossless:
+            shape, subs = aac_plan_metadata(f, chapters=not typed)
+            if first_shape is None:
+                first_shape = shape
+            lossless = shape.get("codec_name") == "aac" and shape == first_shape
+        else:
+            subs = [] if typed else source_chapters(f)
         if subs:
             for j, (s, e, t) in enumerate(subs):
                 s = max(0.0, min(s, d))
@@ -570,6 +559,13 @@ def build_plan(folder, author, title, year, narrator, cover_path, order_method="
         else:
             chapter_list.append((cur, cur + d, typed or default_label(f)))
         cur += d
+
+    normalize = len(ordered) > 1 and not lossless
+    channels = min(2, max(ch or 2 for sr, ch in params))
+    br = None
+    if not lossless:
+        br = int(bitrate_kbps) * 1000 if bitrate_kbps else (max_bitrate or 64000)
+        br = max(64000, min(br, 160000))
 
     free = shutil.disk_usage(out_dir).free
     need = total * ((br or 128000) / 8) * 1.15
@@ -614,6 +610,22 @@ def default_label(fp):
     return re.sub(r"^\s*\d{1,3}\s*[-_.)\]]\s*", "", label).strip() or label
 
 
+def aac_plan_metadata(fp, chapters):
+    """Read the actual stream shape and, when needed, chapter tags in one child."""
+    fields = "stream=codec_name,profile,sample_rate,channels,channel_layout,extradata_hash"
+    if chapters:
+        fields += ":chapter=start_time,end_time:chapter_tags=title"
+    result = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0",
+                             "-show_entries", fields, "-show_data_hash", "sha256",
+                             "-of", "json", fp], capture_output=True)
+    if result.returncode:
+        # Never copy an unproven stream, or lose chapters because a combined read failed.
+        return {}, source_chapters(fp) if chapters else []
+    data = json.loads(result.stdout or b"{}")
+    streams = data.get("streams", [])
+    return (streams[0] if streams else {}), _chapter_rows(data.get("chapters", []))
+
+
 def source_chapters(fp):
     """(start, end, title) for a file that already carries a chapter track.
 
@@ -628,6 +640,10 @@ def source_chapters(fp):
         raw = json.loads(r.stdout).get("chapters", [])
     except Exception:
         return []
+    return _chapter_rows(raw)
+
+
+def _chapter_rows(raw):
     out = []
     for c in raw:
         try:
