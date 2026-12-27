@@ -132,6 +132,29 @@ func findPython() -> String? {
 
 // ------------------------------------------------------------------ the server
 
+// A close during slow startup must cancel exactly the process that this launch
+// owns. Publish the child under the same lock as cancellation, including run().
+final class StartupTicket {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var child: Process?
+    var isCancelled: Bool {
+        lock.lock(); defer { lock.unlock() }; return cancelled
+    }
+    func launch(_ process: Process) throws {
+        lock.lock(); defer { lock.unlock() }
+        guard !cancelled else { throw CancellationError() }
+        try process.run()
+        child = process
+    }
+    func cancel() {
+        lock.lock(); defer { lock.unlock() }
+        cancelled = true
+        if let child, child.isRunning { child.terminate() }
+        child = nil
+    }
+}
+
 final class Server {
     private(set) var process: Process?
     private(set) var owned = false
@@ -139,7 +162,7 @@ final class Server {
     private(set) var url = URL(string: "http://127.0.0.1:8765/")!
     private var log: FileHandle?
 
-    func start() throws {
+    func start(ticket: StartupTicket = StartupTicket()) throws {
         let secret = UUID().uuidString + UUID().uuidString
         guard let p = (8765...8774).first(where: free) else {
             throw Trouble("Every port from 8765 to 8774 is taken.\n\nQuit whatever is using them and open Bookbind again.")
@@ -188,25 +211,29 @@ final class Server {
             pr.standardError = log
         }
 
-        do { try pr.run() } catch {
+        do { try ticket.launch(pr) } catch {
             throw Trouble("The server would not start: \(error.localizedDescription)")
         }
         process = pr
         owned = true
 
         for _ in 0..<120 {
+            guard !ticket.isCancelled else { throw CancellationError() }
             if pr.isRunning && answered(p, pr.processIdentifier, secret) { return }
             if !pr.isRunning { break }
             usleep(250_000)
         }
+        guard !ticket.isCancelled else { throw CancellationError() }
         if pr.isRunning && answered(p, pr.processIdentifier, secret) { return }
         throw Trouble("The server stopped on startup.\n\nWhat it said is in:\n\n\(Where.logFile)")
     }
 
     func stop() {
-        guard owned, let pr = process, pr.isRunning else { return }
-        pr.terminate()
+        if owned, let pr = process, pr.isRunning { pr.terminate() }
         process = nil
+        owned = false
+        try? log?.close()
+        log = nil
     }
 }
 
@@ -314,13 +341,40 @@ final class BookbindWebView: WKWebView {
 
 // ------------------------------------------------------------------- the window
 
+private final class StartingView: NSView {
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        let label = NSTextField(labelWithString: "Starting Bookbind…")
+        label.font = .systemFont(ofSize: 15)
+        label.textColor = NSColor(name: nil) { a in
+            a.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor(srgbRed: 154/255, green: 160/255, blue: 170/255, alpha: 1)
+                : NSColor(srgbRed: 107/255, green: 111/255, blue: 118/255, alpha: 1)
+        }
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([label.centerXAnchor.constraint(equalTo: centerXAnchor),
+                                     label.centerYAnchor.constraint(equalTo: centerYAnchor)])
+    }
+    required init?(coder: NSCoder) { super.init(coder: coder) }
+    override func draw(_ dirtyRect: NSRect) {
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        (dark ? NSColor(srgbRed: 19/255, green: 20/255, blue: 23/255, alpha: 1)
+              : NSColor(srgbRed: 246/255, green: 246/255, blue: 247/255, alpha: 1)).setFill()
+        dirtyRect.fill()
+    }
+}
+
 final class MainWindow: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
-    let server = Server()
+    // Only a readiness-verified child is published to the WebKit delegates.
+    private var server: Server?
+    private var starting: StartupTicket?
+    private weak var startingView: StartingView?
     var window: NSWindow?
     var web: WKWebView!
-    private var ready: (() -> Void)?
 
     func open() {
+        guard window == nil else { return }
         let config = WKWebViewConfiguration()
         config.userContentController.add(self, name: "bookbind")
         // Tells the page it is in the app, so it can offer Finder panels instead of
@@ -348,6 +402,7 @@ final class MainWindow: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
         let w = NSWindow(contentRect: container.frame,
                          styleMask: [.titled, .closable, .miniaturizable, .resizable],
                          backing: .buffered, defer: false)
+        w.isReleasedWhenClosed = false
         w.title = "Bookbind"
         w.minSize = NSSize(width: 880, height: 560)
         w.contentView = container
@@ -356,32 +411,60 @@ final class MainWindow: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
         w.makeKeyAndOrderFront(nil)
         window = w
 
-        web.loadHTMLString("""
-        <html><head><meta charset="utf-8"><style>
-        body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;
-             font:15px -apple-system,sans-serif;color:#6b6f76;background:#f6f6f7}
-        @media(prefers-color-scheme:dark){body{background:#131417;color:#9aa0aa}}
-        </style></head><body>Starting Bookbind…</body></html>
-        """, baseURL: nil)
+        // A native placeholder paints while readiness is pending, without
+        // allocating/navigating a second WebKit document just to show one line.
+        let placeholder = StartingView(frame: container.bounds)
+        placeholder.autoresizingMask = [.width, .height]
+        container.addSubview(placeholder)
+        startingView = placeholder
 
-        do {
-            try server.start()
-            var u = server.url
-            if let f = Bookbind.folderArgument(),
-               var c = URLComponents(url: u, resolvingAgainstBaseURL: false) {
-                c.queryItems = [URLQueryItem(name: "folder", value: f)]
-                u = c.url ?? u
+        let ticket = StartupTicket()
+        starting = ticket
+        // Process discovery and authenticated readiness can take seconds. Never
+        // wait on AppKit: the starting page must paint and Quit must still work.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let candidate = Server()
+            let result = Result { try candidate.start(ticket: ticket) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.starting === ticket else {
+                    candidate.stop()
+                    return
+                }
+                self.starting = nil
+                switch result {
+                case .success:
+                    self.server = candidate
+                    var u = candidate.url
+                    if let f = Bookbind.folderArgument(),
+                       var c = URLComponents(url: u, resolvingAgainstBaseURL: false) {
+                        c.queryItems = [URLQueryItem(name: "folder", value: f)]
+                        u = c.url ?? u
+                    }
+                    self.web.load(URLRequest(url: u))
+                case .failure(let error):
+                    candidate.stop()
+                    self.alert((error as? Trouble)?.text ?? String(describing: error),
+                               "Bookbind cannot start")
+                }
             }
-            web.load(URLRequest(url: u))
-        } catch let t as Trouble {
-            alert(t.text, "Bookbind cannot start")
-        } catch {
-            alert("\(error)", "Bookbind cannot start")
         }
     }
 
     func close() {
-        server.stop()
+        starting?.cancel()
+        starting = nil
+        server?.stop()
+        server = nil
+        // WKUserContentController retains its script handler. Disconnect before
+        // dropping the web view, otherwise a closed reader still owns WebKit.
+        web?.configuration.userContentController.removeScriptMessageHandler(forName: "bookbind")
+        web?.navigationDelegate = nil
+        web?.uiDelegate = nil
+        web?.stopLoading()
+        window?.close()
+        window?.contentView = nil
+        window = nil
+        web = nil
     }
 
     func alert(_ text: String, _ title: String) {
@@ -402,7 +485,7 @@ final class MainWindow: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
         let origin = message.frameInfo.securityOrigin
         guard message.frameInfo.isMainFrame, origin.protocol == "http", origin.host == "127.0.0.1",
-              origin.port == server.port, server.process?.isRunning == true else { return }
+              let server, origin.port == server.port, server.process?.isRunning == true else { return }
         guard let body = message.body as? [String: Any],
               let cmd = body["cmd"] as? String else { return }
         let id = body["id"] as? Int ?? 0
@@ -419,7 +502,7 @@ final class MainWindow: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
         guard let data = try? JSONSerialization.data(withJSONObject: payload),
               let json = String(data: data, encoding: .utf8) else { return }
         // The payload is JSON, and a JSON object is a valid JavaScript object literal.
-        web.evaluateJavaScript("window.__bookbindReply(\(id), \(json))", completionHandler: nil)
+        web?.evaluateJavaScript("window.__bookbindReply(\(id), \(json))", completionHandler: nil)
     }
 
     // MARK: what a drop means
@@ -427,7 +510,7 @@ final class MainWindow: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
     /// Says to the page "files are over you" (or have gone again), which is what
     /// draws and clears the veil.
     private func dragHighlight(_ on: Bool) {
-        web.evaluateJavaScript("window.bookbindDrag(\(on))", completionHandler: nil)
+        web?.evaluateJavaScript("window.bookbindDrag(\(on))", completionHandler: nil)
     }
 
     /// Hands the dropped paths to the page, which decides what each one is: a
@@ -437,7 +520,7 @@ final class MainWindow: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
         let paths = urls.map { $0.path }
         guard let data = try? JSONSerialization.data(withJSONObject: paths),
               let json = String(data: data, encoding: .utf8) else { return }
-        web.evaluateJavaScript("window.bookbindDrop(\(json))", completionHandler: nil)
+        web?.evaluateJavaScript("window.bookbindDrop(\(json))", completionHandler: nil)
     }
 
     private func panel() -> NSOpenPanel {
@@ -495,14 +578,20 @@ final class MainWindow: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
         reply(id, ["ok": true])
     }
 
+    func webView(_ view: WKWebView, didFinish navigation: WKNavigation!) {
+        if view === web, let server, view.url?.port == server.port {
+            startingView?.removeFromSuperview()
+        }
+    }
+
     // MARK: keeping the window for Bookbind only
 
     func webView(_ w: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let u = action.request.url else { decisionHandler(.cancel);return }
         if u.absoluteString == "about:blank" || (u.scheme == "http" && u.host == "127.0.0.1" &&
-            u.port == server.port && u.user == nil && u.password == nil &&
-            (u.path == "/" || u.path == "/index.html") && server.process?.isRunning == true) {
+            u.port == server?.port && u.user == nil && u.password == nil &&
+            (u.path == "/" || u.path == "/index.html") && server?.process?.isRunning == true) {
             decisionHandler(.allow);return
         }
         if action.navigationType == .linkActivated && Self.external(u) { NSWorkspace.shared.open(u) }
