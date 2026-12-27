@@ -25,7 +25,7 @@ jobs:
       - name: Run isolated engine, transport and UI regression checks
         run: |
           python3 -m venv /tmp/bookbind-qa-venv
-          /tmp/bookbind-qa-venv/bin/pip install mutagen==1.47.0
+          /tmp/bookbind-qa-venv/bin/pip install --require-hashes --no-deps -r requirements-qa.lock
           brew install ffmpeg node
           /tmp/bookbind-qa-venv/bin/python -m unittest discover -s tests -v
           node --test tests/test_ui_state.cjs
@@ -47,6 +47,7 @@ jobs:
           RES=Bookbind.app/Contents/Resources
           cp app.py "$RES/"
           cp bookbind_cli.py "$RES/"
+          cp THIRD_PARTY_LICENSES.md "$RES/"
           cp -R static "$RES/"
           chmod +x Bookbind.app/Contents/MacOS/Bookbind
 
@@ -137,13 +138,17 @@ jobs:
           - runner: macos-15-intel
             arch: intel
             want: x86_64
-            ffmpeg_url: https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffmpeg.zip
-            ffprobe_url: https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffprobe.zip
+            ffmpeg_url: https://ffmpeg.martin-riedl.de/download/macos/amd64/1795212433_9.1/ffmpeg.zip
+            ffprobe_url: https://ffmpeg.martin-riedl.de/download/macos/amd64/1795212433_9.1/ffprobe.zip
+            ffmpeg_sha: 35b3d82cccc2c1d644d49d15f5e57eb913a08ef68f798042c90eecec62c51f1e
+            ffprobe_sha: 41ca7b7cba7992e33f1da3f1bf54db8ec103a4d387b1bfac3162062e8b1074ad
           - runner: macos-15
             arch: silicon
             want: arm64
-            ffmpeg_url: https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip
-            ffprobe_url: https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip
+            ffmpeg_url: https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/ffmpeg.zip
+            ffprobe_url: https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/ffprobe.zip
+            ffmpeg_sha: 1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1
+            ffprobe_sha: 6ef2df5f575042923a28537ab37adf936f28bf3e7b85de23a1447ed447ec1dbd
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -155,8 +160,8 @@ jobs:
       # the whole point of this step, not decoration.
       - name: Fetch a static ffmpeg
         env:
-          FFMPEG_SHA: ${{ matrix.arch == 'intel' && vars.BOOKBIND_FFMPEG_INTEL_SHA256 || vars.BOOKBIND_FFMPEG_SILICON_SHA256 }}
-          FFPROBE_SHA: ${{ matrix.arch == 'intel' && vars.BOOKBIND_FFPROBE_INTEL_SHA256 || vars.BOOKBIND_FFPROBE_SILICON_SHA256 }}
+          FFMPEG_SHA: ${{ (matrix.arch == 'intel' && vars.BOOKBIND_FFMPEG_INTEL_SHA256) || (matrix.arch == 'silicon' && vars.BOOKBIND_FFMPEG_SILICON_SHA256) || matrix.ffmpeg_sha }}
+          FFPROBE_SHA: ${{ (matrix.arch == 'intel' && vars.BOOKBIND_FFPROBE_INTEL_SHA256) || (matrix.arch == 'silicon' && vars.BOOKBIND_FFPROBE_SILICON_SHA256) || matrix.ffprobe_sha }}
         run: |
           mkdir -p /tmp/ff /tmp/z1 /tmp/z2
           # The two endpoints differ by one path segment, and the wrong one does not
@@ -190,7 +195,7 @@ jobs:
       - name: Freeze the server and its interpreter
         run: |
           python3 -m venv /tmp/venv
-          /tmp/venv/bin/pip install --quiet --upgrade pip pyinstaller mutagen
+          /tmp/venv/bin/pip install --quiet --require-hashes --no-deps -r requirements-build.lock
           /tmp/venv/bin/python -m PyInstaller --onedir --noconfirm --log-level WARN \
             --name BookbindServer --add-data "static:static" app.py
           du -sh dist/BookbindServer
@@ -201,6 +206,7 @@ jobs:
           mkdir -p "$RES/bin"
           cp -R dist/BookbindServer/. "$RES/bin/"
           cp /tmp/ff/ffmpeg /tmp/ff/ffprobe "$RES/bin/"
+          cp THIRD_PARTY_LICENSES.md "$RES/"
           chmod +x "$RES/bin/ffmpeg" "$RES/bin/ffprobe" Bookbind.app/Contents/MacOS/Bookbind
           file "$RES/bin/BookbindServer"
           lipo -archs Bookbind.app/Contents/MacOS/Bookbind

@@ -137,9 +137,7 @@ python3 -m pip install mutagen
 
 If one of those is missing, the app tells you which and prints the command to fix it.
 
-**First launch.** The app is not signed or notarized, so macOS refuses a plain
-double-click. Right-click `Bookbind.app` → **Open** → **Open**. After that it launches
-normally.
+**Signing & security notice.** Published builds are ad-hoc signed development bundles (not Developer ID–signed and not Apple-notarized). Do **not** disable macOS security protections or bypass Gatekeeper. If you prefer to run a locally built copy, inspect the source below and run `python3 app.py` or build the window shell locally with `./build/make_window.sh`. See `THIRD_PARTY_LICENSES.md` for pinned dependency provenance and GPLv3 corresponding-source requirements for bundled archives.
 
 ### Checking for an update
 
