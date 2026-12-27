@@ -160,23 +160,43 @@ def _release_fetch(url, limit, sink=None, method="GET"):
 def check_self_update():
     cur=version(); base={"currentVersion":cur,"latestVersion":cur,"updateAvailable":False,"canSelfReplace":False,"releaseUrl":_RELEASES+"/latest"}
     try:
+        sums_text = None
         try:
             data=json.loads(_release_fetch("https://api.github.com/repos/"+REPO+"/releases/latest",1024*1024))
         except (OSError,ValueError):
             url=_release_fetch(_RELEASES+"/latest",0,method="HEAD")
             if not re.fullmatch(re.escape(_RELEASES)+"/tag/v"+_STABLE,url): raise ValueError("Unknown release.")
             tag=url.rsplit("/",1)[1]
-            fallback_names = ["SHA256SUMS.txt", f"Bookbind-{tag[1:]}-macos-silicon.zip", f"Bookbind-{tag[1:]}-macos-intel.zip", f"Bookbind-{tag[1:]}-macos-universal.zip"]
-            if not is_bundled_install():
-                fallback_names.append(f"Bookbind-{tag[1:]}-macos.zip")
-            data={"tag_name":tag,"assets":[{"name":n,"browser_download_url":_RELEASES+"/download/"+tag+"/"+n} for n in fallback_names]}
+            base.update(latestVersion=tag[1:], releaseUrl=_RELEASES+"/tag/"+tag)
+            if not is_newer_version(tag,cur): return base
+            sums_url = _RELEASES+"/download/"+tag+"/SHA256SUMS.txt"
+            sums_text = _release_fetch(sums_url, 256*1024).decode()
+            v = tag[1:]
+            all_names = (
+                f"Bookbind-{v}-macos-silicon.zip",
+                f"Bookbind-{v}-macos-intel.zip",
+                f"Bookbind-{v}-macos-universal.zip",
+                f"Bookbind-{v}-macos.zip",
+            )
+            rows = [r.split() for r in sums_text.splitlines()]
+            discovered = ["SHA256SUMS.txt"]
+            for n in all_names:
+                mentions = [r for r in rows if len(r) == 2 and r[1].removeprefix("*") == n]
+                if not mentions:
+                    continue
+                if not parse_sha256sums(sums_text, n):
+                    raise ValueError("Missing or ambiguous checksum for this Mac.")
+                discovered.append(n)
+            data={"tag_name":tag,"assets":[{"name":n,"browser_download_url":_RELEASES+"/download/"+tag+"/"+n} for n in discovered]}
         tag=data.get("tag_name","")
         if data.get("draft") or data.get("prerelease") or not re.fullmatch("v"+_STABLE,tag): raise ValueError("No stable release.")
         base.update(latestVersion=tag[1:], releaseUrl=_RELEASES+"/tag/"+tag)
         if not is_newer_version(tag,cur): return base
         name,url,sums=select_macos_asset(data.get("assets",[]),tag=tag)
         if not url or not sums: raise ValueError("Missing supported archive or SHA256SUMS.txt.")
-        digest=parse_sha256sums(_release_fetch(sums,256*1024).decode(),name)
+        if sums_text is None:
+            sums_text = _release_fetch(sums,256*1024).decode()
+        digest=parse_sha256sums(sums_text,name)
         if not digest: raise ValueError("Missing or ambiguous checksum for this Mac.")
         ticket=uuid.uuid4().hex
         with _REVIEW_LOCK:

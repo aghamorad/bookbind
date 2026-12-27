@@ -144,5 +144,91 @@ class BundledDetectionTests(unittest.TestCase):
             self.assertFalse(self.detect(res))
 
 
+class CheckSelfUpdateHeadFallbackTests(unittest.TestCase):
+    SUM_UNI = "a" * 64
+    SUM_LIGHT = "b" * 64
+    SUM_INTEL = "c" * 64
+
+    def run_fallback(self, sums_body, machine="arm64", bundled=True, tag="v9.9.9"):
+        calls = []
+        tag_url = f"{app._RELEASES}/tag/{tag}"
+        sums_url = f"{app._RELEASES}/download/{tag}/SHA256SUMS.txt"
+
+        def fake_fetch(url, limit, sink=None, method="GET"):
+            calls.append((method, url, limit))
+            if url.startswith("https://api.github.com/"):
+                raise OSError("API rate-limited")
+            if method == "HEAD" and url == f"{app._RELEASES}/latest":
+                return tag_url
+            if url == sums_url:
+                if isinstance(sums_body, Exception):
+                    raise sums_body
+                return sums_body.encode("utf-8")
+            raise AssertionError(f"Unexpected fetch: {method} {url}")
+
+        with mock.patch.object(app, "version", return_value="1.5.5"), \
+                mock.patch.object(app, "_release_fetch", side_effect=fake_fetch), \
+                mock.patch.object(app, "is_bundled_install", return_value=bundled), \
+                mock.patch.object(app.platform, "machine", return_value=machine):
+            with app._REVIEW_LOCK:
+                app._REVIEWS.clear()
+            res = app.check_self_update()
+            with app._REVIEW_LOCK:
+                review = app._REVIEWS.get(res.get("reviewId"))
+        return res, review, calls
+
+    def test_api_failure_with_universal_only_release_succeeds_for_bundled(self):
+        body = f"{self.SUM_UNI}  Bookbind-9.9.9-macos-universal.zip\n"
+        res, review, calls = self.run_fallback(body, machine="arm64", bundled=True)
+        self.assertTrue(res["updateAvailable"])
+        self.assertEqual(res["assetName"], "Bookbind-9.9.9-macos-universal.zip")
+        self.assertIsNotNone(review)
+        self.assertEqual(review[0], "Bookbind-9.9.9-macos-universal.zip")
+        self.assertEqual(review[1], f"{app._RELEASES}/download/v9.9.9/Bookbind-9.9.9-macos-universal.zip")
+        self.assertEqual(review[2], self.SUM_UNI)
+        # SHA256SUMS.txt fetched once, bounded to 256 KiB
+        sums_calls = [c for c in calls if c[1].endswith("/SHA256SUMS.txt")]
+        self.assertEqual(len(sums_calls), 1)
+        self.assertEqual(sums_calls[0][2], 256 * 1024)
+
+    def test_api_failure_with_lightweight_only_succeeds_for_nonbundled(self):
+        body = f"{self.SUM_LIGHT}  Bookbind-9.9.9-macos.zip\n"
+        res, review, _ = self.run_fallback(body, machine="arm64", bundled=False)
+        self.assertTrue(res["updateAvailable"])
+        self.assertEqual(res["assetName"], "Bookbind-9.9.9-macos.zip")
+        self.assertIsNotNone(review)
+        self.assertEqual(review[2], self.SUM_LIGHT)
+
+    def test_api_failure_with_lightweight_only_never_downgrades_bundled(self):
+        body = f"{self.SUM_LIGHT}  Bookbind-9.9.9-macos.zip\n"
+        res, review, _ = self.run_fallback(body, machine="arm64", bundled=True)
+        self.assertFalse(res["updateAvailable"])
+        self.assertIsNone(review)
+        self.assertIn("error", res)
+
+    def test_api_failure_with_wrong_arch_only_fails_closed_for_bundled(self):
+        body = f"{self.SUM_INTEL}  Bookbind-9.9.9-macos-intel.zip\n"
+        res, review, _ = self.run_fallback(body, machine="arm64", bundled=True)
+        self.assertFalse(res["updateAvailable"])
+        self.assertIsNone(review)
+        self.assertIn("error", res)
+
+    def test_api_failure_with_missing_checksum_file_fails_closed(self):
+        res, review, _ = self.run_fallback(OSError("404"), machine="arm64", bundled=True)
+        self.assertFalse(res["updateAvailable"])
+        self.assertIsNone(review)
+        self.assertIn("error", res)
+
+    def test_api_failure_with_ambiguous_checksum_fails_closed(self):
+        body = (
+            f"{self.SUM_UNI}  Bookbind-9.9.9-macos-universal.zip\n"
+            f"{self.SUM_LIGHT}  Bookbind-9.9.9-macos-universal.zip\n"
+        )
+        res, review, _ = self.run_fallback(body, machine="arm64", bundled=True)
+        self.assertFalse(res["updateAvailable"])
+        self.assertIsNone(review)
+        self.assertIn("error", res)
+
+
 if __name__ == "__main__":
     unittest.main()
