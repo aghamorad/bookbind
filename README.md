@@ -124,18 +124,24 @@ Not sure which Mac you have? Apple menu → **About This Mac**. If the chip says
 take the *silicon* one; if it says **Intel** take the *intel* one. *(Note: `v1.5.5`, like `v1.5.4`, publishes the lightweight `Bookbind-1.5.5-macos.zip` only; bundled archives remain held pending GPLv3 §6 corresponding-source hosting, native Intel verification, and Developer ID notarization.)*
 
 The two big ones already contain the Python and the ffmpeg they need — that is the whole
-point of them, and why they are large. The small one is for people who already have those
-installed (or would rather have them):
+point of them, and why they are large. The small one is for people who already have Python 3
+and FFmpeg installed (or would rather keep dependencies separate). Modern Homebrew Python
+is externally managed (PEP 668), so create Bookbind's dedicated virtual environment once
+using the hash-pinned lockfile bundled inside `Bookbind.app` (no global `pip` and no
+`--break-system-packages`):
 
 ```bash
 brew install python3 ffmpeg
+python3 -m venv "$HOME/Library/Application Support/Bookbind/venv"
+"$HOME/Library/Application Support/Bookbind/venv/bin/pip" install \
+  --require-hashes --no-deps \
+  -r "/Applications/Bookbind.app/Contents/Resources/requirements-qa.lock"
 ```
 
-```bash
-python3 -m pip install mutagen
-```
-
-If one of those is missing, the app tells you which and prints the command to fix it.
+When opened from Finder, `Bookbind.app` automatically checks
+`~/Library/Application Support/Bookbind/venv/bin/python3` first. If that environment is
+missing or incomplete, Bookbind stops cleanly and shows these exact setup steps — it never
+downloads or installs Python packages automatically.
 
 **Signing & security notice.** Published builds are ad-hoc signed development bundles (not Developer ID–signed and not Apple-notarized). Do **not** disable macOS security protections or bypass Gatekeeper. If you prefer to run a locally built copy, inspect the source below and run `python3 app.py` or build the window shell locally with `./build/make_window.sh`. See `THIRD_PARTY_LICENSES.md` for pinned dependency provenance and GPLv3 corresponding-source requirements for bundled archives.
 

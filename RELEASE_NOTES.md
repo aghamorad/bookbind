@@ -8,10 +8,17 @@
 
 ### Distribution, External Dependencies & Signing Notice
 
-- **Lightweight-only asset contract:** Matching `v1.5.4`, this release distributes **`Bookbind-1.5.5-macos.zip`** + **`SHA256SUMS.txt`** only (universal `arm64` + `x86_64` Swift window shell plus Python source/UI assets, with zero bundled FFmpeg/Python binaries).
-- **External local dependencies required:** `python3`, `mutagen`, `ffmpeg`, and `ffprobe` on `PATH` (for example via Homebrew `brew install python3 ffmpeg` and `python3 -m pip install mutagen`).
+- **Lightweight-only asset contract:** Matching `v1.5.4`, this release distributes **`Bookbind-1.5.5-macos.zip`** + **`SHA256SUMS.txt`** only (universal `arm64` + `x86_64` Swift window shell plus Python source, hash-pinned `requirements-qa.lock`, and UI assets, with zero bundled FFmpeg/Python binaries).
+- **External local dependencies (PEP 668–safe app venv):** Requires `python3`, `ffmpeg`/`ffprobe`, and an isolated app-specific virtual environment created once with hash verification (no global `pip` and no `--break-system-packages`):
+  ```bash
+  brew install python3 ffmpeg
+  python3 -m venv "$HOME/Library/Application Support/Bookbind/venv"
+  "$HOME/Library/Application Support/Bookbind/venv/bin/pip" install --require-hashes --no-deps -r "/Applications/Bookbind.app/Contents/Resources/requirements-qa.lock"
+  ```
+  `Bookbind.app` discovers `~/Library/Application Support/Bookbind/venv/bin/python3` automatically under ordinary Finder `PATH` and fails honestly without auto-downloading if the environment is absent or broken.
+- **Manual upgrade security notice for `v1.5.4` users:** `v1.5.4` checks `releases/latest` on launch, and its legacy in-app installer falls through checksum-fetch errors and strips macOS quarantine before auto-swapping. **Do not use `v1.5.4`'s legacy in-app install button.** Download `Bookbind-1.5.5-macos.zip` and `SHA256SUMS.txt` manually from GitHub Releases, verify with `shasum -a 256 -c SHA256SUMS.txt`, and replace the app manually. `v1.5.5` removes legacy auto-swap and hands off verified quarantined ZIPs only.
 - **Signing disclosure:** This archive is an **ad-hoc signed** macOS development build (`Signature=adhoc`, `TeamIdentifier=not set`); it is **not Developer ID–signed and not Apple-notarized**. Do **not** weaken macOS security settings or bypass Gatekeeper. If you prefer a locally built copy, inspect the source repository and run `python3 app.py` or build the native wrapper with `./build/make_window.sh`.
-- **Verification & held gates:** Verified with offline synthetic non-musical tests (`74/74` unit, `11/11` UI state, `7/7` harness, privacy scan `0` hits, and isolated sandboxed foreground visual/AX/lifecycle smoke). Bundled `macos-silicon` and `macos-intel` archives remain **held** pending GPLv3 §6 corresponding-source hosting for static FFmpeg, native Intel hardware verification, and Developer ID notarization. Previous `v1.5.4` remains intact for rollback.
+- **Verification & held gates:** Verified with offline synthetic non-musical tests (`74/74` unit, `11/11` UI state, `7/7` harness, Finder-PATH app-venv + 3-track synthetic bind/undo regression, privacy scan `0` hits, and isolated sandboxed foreground visual/AX/lifecycle smoke). Bundled `macos-silicon` and `macos-intel` archives remain **held** pending GPLv3 §6 corresponding-source hosting for static FFmpeg, native Intel hardware verification, and Developer ID notarization. Previous `v1.5.4` remains intact for rollback.
 
 ## 1.5.2 — progress stays live while a bind is running
 

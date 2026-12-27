@@ -47,6 +47,7 @@ jobs:
           RES=Bookbind.app/Contents/Resources
           cp app.py "$RES/"
           cp bookbind_cli.py "$RES/"
+          cp requirements-qa.lock "$RES/"
           cp THIRD_PARTY_LICENSES.md "$RES/"
           cp -R static "$RES/"
           chmod +x Bookbind.app/Contents/MacOS/Bookbind
@@ -87,6 +88,7 @@ jobs:
           codesign --verify --deep --strict --all-architectures /tmp/out/Bookbind.app
           test -x /tmp/out/Bookbind.app/Contents/MacOS/Bookbind
           test -f /tmp/out/Bookbind.app/Contents/Resources/app.py
+          test -f /tmp/out/Bookbind.app/Contents/Resources/requirements-qa.lock
           test -f /tmp/out/Bookbind.app/Contents/Resources/static/index.html
           test -f /tmp/out/Bookbind.app/Contents/Resources/AppIcon.icns
           # A bundle that says 1.5.0 while carrying 1.5.1 is how a reader ends up

@@ -39,8 +39,34 @@ enum Where {
         return fm.fileExists(atPath: root + "/app.py") ? root : nil
     }
 
+    static var userHome: String {
+        if let h = ProcessInfo.processInfo.environment["HOME"], h.hasPrefix("/") {
+            return h
+        }
+        return NSHomeDirectory()
+    }
+
+    /// Explicit, app-specific virtual environment discovered even under ordinary Finder PATH.
+    static var appVenvDir: String {
+        (userHome as NSString).appendingPathComponent("Library/Application Support/Bookbind/venv")
+    }
+
+    static var appVenvPython: String {
+        appVenvDir + "/bin/python3"
+    }
+
+    static var requirementsLockPath: String {
+        let bundled = resources + "/requirements-qa.lock"
+        if fm.fileExists(atPath: bundled) { return bundled }
+        if let root = sourceRoot {
+            let local = root + "/requirements-qa.lock"
+            if fm.fileExists(atPath: local) { return local }
+        }
+        return "/Applications/Bookbind.app/Contents/Resources/requirements-qa.lock"
+    }
+
     static var logFile: String {
-        let dir = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Logs/Bookbind")
+        let dir = (userHome as NSString).appendingPathComponent("Library/Logs/Bookbind")
         try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
         return dir + "/Bookbind.log"
     }
@@ -114,20 +140,40 @@ func runs(_ exe: String, _ args: [String]) -> Bool {
     return p.terminationStatus == 0
 }
 
-/// The first python3 that can import mutagen -- it is what reads the tags -- falling
-/// back to any python3 at all, so the error can say what is missing rather than
-/// pretending there is no Python here.
-func findPython() -> String? {
+struct PythonDiscovery {
+    let runnableWithMutagen: String?
+    let anyPython: String?
+    let appVenvPresent: Bool
+}
+
+/// Prefer Bookbind's explicit app-specific virtual environment first so Finder launches
+/// work cleanly on PEP 668 externally-managed Homebrew Python without global pip installs.
+/// Falls back deterministically to standard Python paths and PATH only if the app venv is
+/// absent or does not provide `mutagen`. Never downloads or installs packages automatically.
+func findPython() -> PythonDiscovery {
+    let appVenvPresent = fm.fileExists(atPath: Where.appVenvDir)
+    let appVenvCfg = Where.appVenvDir + "/pyvenv.cfg"
+    if appVenvPresent,
+       fm.fileExists(atPath: appVenvCfg),
+       fm.isExecutableFile(atPath: Where.appVenvPython),
+       runs(Where.appVenvPython, ["-c", "import mutagen"]) {
+        return PythonDiscovery(runnableWithMutagen: Where.appVenvPython, anyPython: Where.appVenvPython, appVenvPresent: true)
+    }
+
     var candidates = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
     for dir in (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":") {
-        candidates.append(String(dir) + "/python3")
+        let trimmed = String(dir)
+        if !trimmed.isEmpty { candidates.append(trimmed + "/python3") }
     }
+    var seen = Set<String>()
     var any: String?
-    for c in candidates where fm.isExecutableFile(atPath: c) {
+    for c in candidates where seen.insert(c).inserted && fm.isExecutableFile(atPath: c) {
         if any == nil { any = c }
-        if runs(c, ["-c", "import mutagen"]) { return c }
+        if runs(c, ["-c", "import mutagen"]) {
+            return PythonDiscovery(runnableWithMutagen: c, anyPython: any, appVenvPresent: appVenvPresent)
+        }
     }
-    return any
+    return PythonDiscovery(runnableWithMutagen: nil, anyPython: any, appVenvPresent: appVenvPresent)
 }
 
 // ------------------------------------------------------------------ the server
@@ -178,12 +224,33 @@ final class Server {
             env["PATH"] = bin + ":/usr/bin:/bin:/usr/sbin:/sbin"
             pr.executableURL = URL(fileURLWithPath: frozen)
         } else if let root = Where.sourceRoot {
-            let py = findPython()
-            guard let py else {
-                throw Trouble("Bookbind needs Python 3.\n\nInstall it with:\n\n    brew install python3\n    python3 -m pip install mutagen")
-            }
-            guard runs(py, ["-c", "import mutagen"]) else {
-                throw Trouble("Python 3 is here, but the `mutagen` library is missing — it is what reads the tags.\n\nInstall it with:\n\n    python3 -m pip install mutagen")
+            let found = findPython()
+            let lock = Where.requirementsLockPath
+            guard let py = found.runnableWithMutagen else {
+                if found.anyPython == nil {
+                    throw Trouble(
+                        "Bookbind needs Python 3 and an isolated virtual environment (nothing is downloaded automatically).\n\n" +
+                        "Install Python 3 and FFmpeg, then create Bookbind's app environment:\n\n" +
+                        "    brew install python3 ffmpeg\n" +
+                        "    python3 -m venv \"$HOME/Library/Application Support/Bookbind/venv\"\n" +
+                        "    \"$HOME/Library/Application Support/Bookbind/venv/bin/pip\" install --require-hashes --no-deps -r \"\(lock)\""
+                    )
+                }
+                if found.appVenvPresent {
+                    throw Trouble(
+                        "Bookbind's virtual environment at ~/Library/Application Support/Bookbind/venv is incomplete or missing `mutagen` (nothing is downloaded automatically).\n\n" +
+                        "Move the broken folder aside and recreate it with hash verification:\n\n" +
+                        "    mv \"$HOME/Library/Application Support/Bookbind/venv\" \"$HOME/.Trash/Bookbind-venv-old\"\n" +
+                        "    python3 -m venv \"$HOME/Library/Application Support/Bookbind/venv\"\n" +
+                        "    \"$HOME/Library/Application Support/Bookbind/venv/bin/pip\" install --require-hashes --no-deps -r \"\(lock)\""
+                    )
+                }
+                throw Trouble(
+                    "Python 3 is here, but Bookbind's isolated `mutagen` virtual environment is not set up yet (nothing is downloaded automatically).\n\n" +
+                    "Create it once with hash verification (no global pip or --break-system-packages needed):\n\n" +
+                    "    python3 -m venv \"$HOME/Library/Application Support/Bookbind/venv\"\n" +
+                    "    \"$HOME/Library/Application Support/Bookbind/venv/bin/pip\" install --require-hashes --no-deps -r \"\(lock)\""
+                )
             }
             env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
             pr.executableURL = URL(fileURLWithPath: py)
@@ -683,7 +750,7 @@ struct Bookbind {
     The window keeps everything: the file list, the chapter titles, the checks.
     For the same engine with no window at all -- a script, a big pile, a cron job:
 
-      python3 \(Where.sourceRoot ?? "~/C3PO/Bookbind")/bookbind_cli.py PATH --author … --title …
+      python3 \(Where.sourceRoot ?? "/Applications/Bookbind.app/Contents/Resources")/bookbind_cli.py PATH --author … --title …
     """
 
     /// A folder named on the command line, so the window opens on it. Flags and
@@ -714,7 +781,15 @@ struct Bookbind {
                 probe.stop()
                 print("Verified owned Bookbind child PID and readiness proof.")
                 return
-            } catch { probe.stop(); FileHandle.standardError.write(Data("Owned child startup failed.\n".utf8)); exit(1) }
+            } catch let t as Trouble {
+                probe.stop()
+                FileHandle.standardError.write(Data((t.text + "\n").utf8))
+                exit(1)
+            } catch {
+                probe.stop()
+                FileHandle.standardError.write(Data("Owned child startup failed.\n".utf8))
+                exit(1)
+            }
         }
         let app = NSApplication.shared
         let delegate = BookbindApp()

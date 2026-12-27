@@ -20,9 +20,11 @@ SDK=$(xcrun --sdk macosx --show-sdk-path)
 for arch in arm64 x86_64; do
   echo "compiling $arch"
   swiftc -parse-as-library -swift-version 5 -O \
+    -file-prefix-map "$PWD=/src" -file-prefix-map "$(pwd -P)=/src" \
     -sdk "$SDK" -target "${arch}-apple-macos11.0" \
     -module-cache-path "$TMP/modcache" \
     -o "$TMP/Bookbind-$arch" build/window.swift
+  strip -x "$TMP/Bookbind-$arch"
 done
 
 # Stage the whole bundle, sign the exact resource set, then publish only verified files.
