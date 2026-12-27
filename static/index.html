@@ -596,11 +596,19 @@ function clearFiles() {
   $('scanout').innerHTML = '';
 }
 
-function drawFiles() {
-  const on = list.filter(f => f.on);
-  const secs = on.reduce((n, f) => n + (f.secs || 0), 0);
+// Structural edits rebuild the list and its totals. A checkbox changes just one row.
+// The scanner supplies seconds to two decimal places. Integer hundredths keep
+// repeated uncheck/recheck cycles exact even at a half-second rounding boundary.
+let includedCount = 0, includedHundredths = 0;
+const hundredths = f => Math.round((f.secs || 0) * 100);
+function showIncluded() {
   $('filecount').textContent = list.length
-    ? `${on.length} of ${list.length} · ${mmss(secs)}` : '';
+    ? `${includedCount} of ${list.length} · ${mmss(includedHundredths / 100)}` : '';
+}
+function drawFiles() {
+  includedCount = includedHundredths = 0;
+  for (const f of list) if (f.on) { includedCount++; includedHundredths += hundredths(f); }
+  showIncluded();
   $('clearfiles').hidden = !list.length;
   if (!list.length) {
     $('filearea').innerHTML = `<div class="empty">No files yet. Choose a folder above and
@@ -608,21 +616,21 @@ function drawFiles() {
     return;
   }
   $('filearea').innerHTML = '<div class="files">' + list.map((f, i) => `
-    <div class="filerow ${f.on ? '' : 'off'}">
+    <div class="filerow ${f.on ? '' : 'off'}" data-index="${i}">
       <input type="checkbox" ${f.on ? 'checked' : ''} title="Include this one"
-             onchange="toggle(${i}, this.checked)">
+             onchange="toggle(rowIndex(this), this)">
       <div class="tl">
         <input type="text" value="${esc(f.title)}" placeholder="${esc(f.name)}"
-               title="${esc(f.path)}" oninput="retitle(${i}, this.value)">
+               title="${esc(f.path)}" oninput="retitle(rowIndex(this), this.value)">
         ${f.rel === f.name && !elsewhere(f) ? '' :
           `<div class="nm">${esc(f.rel)}${elsewhere(f) ? ' &middot; from elsewhere' : ''}</div>`}
       </div>
       <div class="mv">
         <span class="len">${mmss(f.secs)}</span>
-        <button class="tiny" title="Move up" onclick="move(${i},-1)" ${i ? '' : 'disabled'}>&uarr;</button>
-        <button class="tiny" title="Move down" onclick="move(${i},1)"
+        <button class="tiny" title="Move up" data-up onclick="move(this,-1)" ${i ? '' : 'disabled'}>&uarr;</button>
+        <button class="tiny" title="Move down" data-down onclick="move(this,1)"
                 ${i < list.length - 1 ? '' : 'disabled'}>&darr;</button>
-        <button class="tiny" title="Drop from the list" onclick="drop(${i})">&times;</button>
+        <button class="tiny" title="Drop from the list" onclick="drop(rowIndex(this))">&times;</button>
       </div>
     </div>`).join('') + '</div>'
     + (list.some(elsewhere) ? `<p class="hint" style="margin-top:12px">Some of these
@@ -630,15 +638,35 @@ function drawFiles() {
         They still go into the book. Files outside this folder stay exactly where they are.</p>` : '');
 }
 
-function toggle(i, on) { list[i].on = on; drawFiles(); }
+const rowIndex = el => Number(el.closest('.filerow').dataset.index);
+function toggle(i, checkbox) {
+  const f = list[i], on = checkbox.checked;
+  if (f.on === on) return;
+  f.on = on;
+  const delta = on ? 1 : -1;
+  includedCount += delta;
+  includedHundredths += delta * hundredths(f);
+  checkbox.closest('.filerow').classList.toggle('off', !on);
+  showIncluded();
+}
 function retitle(i, v) { list[i].title = v; }
 function drop(i) { list.splice(i, 1); drawFiles(); }
-function move(i, by) {
-  const j = i + by;
-  if (j < 0 || j >= list.length) return;
+function move(button, by) {
+  const row = button.closest('.filerow'), i = Number(row.dataset.index), j = i + by;
+  const neighbor = by < 0 ? row.previousElementSibling : row.nextElementSibling;
+  if (!neighbor || j < 0 || j >= list.length) return;
   [list[i], list[j]] = [list[j], list[i]];
   $('arrange').value = 'mine';
-  drawFiles();
+  // Move the neighbor around the focused row, not the focused control out of the DOM.
+  row.parentElement.insertBefore(neighbor, by < 0 ? row.nextSibling : row);
+  const wasFocused = document.activeElement === button;
+  for (const [el, at] of [[row, j], [neighbor, i]]) {
+    el.dataset.index = at;
+    el.querySelector('[data-up]').disabled = at === 0;
+    el.querySelector('[data-down]').disabled = at === list.length - 1;
+  }
+  if (wasFocused && button.disabled)
+    row.querySelector(by < 0 ? '[data-down]' : '[data-up]').focus();
 }
 
 function arrangeBy(how) {
@@ -856,7 +884,25 @@ document.addEventListener('drop', e => {
    then the place the book was written. Closing it does not stop the job -- the
    Jobs list keeps every run, and its Progress button brings this back. */
 const dlg = { id: null, open: false, job: null };
-let lastJobs = [];
+let lastJobs = [], queueMounted = false;
+// Only data the queue or open dialogue shows. Historic log entries before the
+// eight visible lines cannot change either view; do not copy long logs per poll.
+const jobViewFields = ['id','name','state','n','secs','pct','elapsed','note','out','folder','can_restore'];
+function sameJobView(a, b) {
+  if (!a || !b) return false;
+  for (const k of jobViewFields)
+    if (a[k] !== b[k]) return false;
+  if (a.checks.length !== b.checks.length) return false;
+  for (let i = 0; i < a.checks.length; i++) {
+    const x = a.checks[i], y = b.checks[i];
+    if (x.ok !== y.ok || x.name !== y.name || x.detail !== y.detail) return false;
+  }
+  const lines = Math.min(8, a.log.length);
+  if (lines !== Math.min(8, b.log.length)) return false;
+  for (let i = 1; i <= lines; i++)
+    if (a.log[a.log.length - i] !== b.log[b.log.length - i]) return false;
+  return true;
+}
 
 const STAGE = {
   queued: 'Waiting for the engine',
@@ -1040,15 +1086,24 @@ async function poll(force) {
   }
   if ($('jobsstatus')) $('jobsstatus').textContent = '';
   const jobs = r.jobs;
+  const live = jobs.some(running), area = $('jobs');
+  if (!queueMounted || jobs.length !== lastJobs.length ||
+      jobs.some((j, i) => j.id !== lastJobs[i].id)) {
+    area.innerHTML = jobs.length ? jobs.map(renderJob).join('')
+      : '<div class="empty">Nothing running yet.</div>';
+    queueMounted = true;
+  } else {
+    jobs.forEach((j, i) => {
+      if (!sameJobView(lastJobs[i], j)) area.children[i].outerHTML = renderJob(j);
+    });
+  }
   lastJobs = jobs;
-  const live = jobs.some(running);
-  $('jobs').innerHTML = jobs.length ? jobs.map(renderJob).join('')
-    : '<div class="empty">Nothing running yet.</div>';
   // The dialogue follows one job by its id, so a run started elsewhere cannot
   // walk off with a dialogue that is already showing something else.
   if (dlg.open && dlg.id) {
     const j = jobs.find(x => x.id === dlg.id);
-    if (j) dlgRender(j);
+    if (j && !sameJobView(dlg.job, j)) dlgRender(j);
+    else if (j) dlg.job = j;
   }
   clearTimeout(timer);
   if (live) timer = setTimeout(poll, 800);
