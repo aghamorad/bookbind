@@ -13,6 +13,7 @@ import platform
 import plistlib
 import queue
 import re
+import select
 import shutil
 import ssl
 import subprocess
@@ -1346,13 +1347,40 @@ def follow_parent():
     from before the update. Only set when the app starts us, so running this by
     hand keeps behaving like any other server.
     """
-    pid = os.environ.get("BOOKBIND_PARENT")
-    if not (pid and pid.isdigit()):
+    raw_pid = os.environ.get("BOOKBIND_PARENT")
+    if not (raw_pid and raw_pid.isdigit()):
         return
+    pid = int(raw_pid)
+    if os.getppid() != pid:
+        os._exit(0)
+
+    # On macOS, the kernel can notify us when our exact launching parent exits.
+    # No recurring wakeups while the parent is alive. Recheck after registration
+    # to close the exit-before-registration race; preserve the portable fallback.
+    if hasattr(select, "kqueue"):
+        watcher = None
+        try:
+            watcher = select.kqueue()
+            event = select.kevent(pid, filter=select.KQ_FILTER_PROC,
+                flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE | select.KQ_EV_ONESHOT,
+                fflags=select.KQ_NOTE_EXIT)
+            watcher.control([event], 0, 0)
+            if os.getppid() != pid:
+                os._exit(0)
+            events = watcher.control(None, 1, None)
+            if any(e.ident == pid and e.fflags & select.KQ_NOTE_EXIT for e in events):
+                os._exit(0)
+        except (OSError, OverflowError):
+            # Kernel facility unavailable or the parent disappeared during setup.
+            pass
+        finally:
+            if watcher is not None:
+                watcher.close()
+
     while True:
-        time.sleep(1)
-        if os.getppid() != int(pid):
+        if os.getppid() != pid:
             os._exit(0)
+        time.sleep(1)
 
 
 if __name__ == "__main__":
