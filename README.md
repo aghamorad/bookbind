@@ -121,7 +121,7 @@ Three builds of the same app. Take whichever suits the machine, from
 | `Bookbind-<version>-macos.zip` | ~2 MB | either | Python 3 with `mutagen`, and ffmpeg |
 
 Not sure which Mac you have? Apple menu → **About This Mac**. If the chip says **Apple M…**
-take the *silicon* one; if it says **Intel** take the *intel* one.
+take the *silicon* one; if it says **Intel** take the *intel* one. *(Note: `v1.5.5`, like `v1.5.4`, publishes the lightweight `Bookbind-1.5.5-macos.zip` only; bundled archives remain held pending GPLv3 §6 corresponding-source hosting, native Intel verification, and Developer ID notarization.)*
 
 The two big ones already contain the Python and the ffmpeg they need — that is the whole
 point of them, and why they are large. The small one is for people who already have those

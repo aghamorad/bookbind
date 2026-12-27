@@ -1,8 +1,8 @@
 name: Release
 
 on:
-  push:
-    tags: ["v*"]
+  # Dispatch only from an already-reviewed tag; pushing tags must never
+  # automatically build or publish held bundled artifacts.
   workflow_dispatch:
     inputs:
       tag:
@@ -10,7 +10,7 @@ on:
         required: true
 
 env:
-  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  TAG: ${{ github.event.inputs.tag }}
 
 permissions:
   contents: read
@@ -151,6 +151,21 @@ jobs:
             ffprobe_sha: 6ef2df5f575042923a28537ab37adf936f28bf3e7b85de23a1447ed447ec1dbd
     runs-on: ${{ matrix.runner }}
     steps:
+      - name: Fail closed until bundled GPLv3 source & native approval gates are met
+        env:
+          ALLOW_BUNDLED: ${{ vars.BOOKBIND_BUNDLED_RELEASE_APPROVED }}
+          GPL_SOURCE_URL: ${{ vars.BOOKBIND_BUNDLED_GPL_SOURCE_URL }}
+        run: |
+          set -euo pipefail
+          if [[ "$TAG" == "v1.5.5" ]]; then
+            echo "HOLD: v1.5.5 is lightweight-only; bundled archives are blocked." >&2
+            exit 1
+          fi
+          if [[ "$ALLOW_BUNDLED" != "true" || ! "$GPL_SOURCE_URL" =~ ^https:// ]]; then
+            echo "HOLD: bundled release requires explicit BOOKBIND_BUNDLED_RELEASE_APPROVED=true and https:// BOOKBIND_BUNDLED_GPL_SOURCE_URL." >&2
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
@@ -319,10 +334,16 @@ jobs:
       - name: Publish one immutable, complete archive set
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          TAG: ${{ github.event.inputs.tag }}
+          ALLOW_BUNDLED: ${{ vars.BOOKBIND_BUNDLED_RELEASE_APPROVED }}
+          GPL_SOURCE_URL: ${{ vars.BOOKBIND_BUNDLED_GPL_SOURCE_URL }}
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$TAG" == "v1.5.5" || "$ALLOW_BUNDLED" != "true" || ! "$GPL_SOURCE_URL" =~ ^https:// ]]; then
+            echo "HOLD: bundled public release is disabled for $TAG until GPLv3 corresponding source and native Intel gates are approved." >&2
+            exit 1
+          fi
           cd reviewed
           files=("Bookbind-${TAG#v}-macos.zip" "Bookbind-${TAG#v}-macos-intel.zip" "Bookbind-${TAG#v}-macos-silicon.zip")
           sha256sum "${files[@]}" > SHA256SUMS.txt

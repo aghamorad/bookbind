@@ -1,12 +1,17 @@
-## 1.5.5 — private QA candidate (not published)
+## 1.5.5 — Lightweight macOS Update (`Bookbind-1.5.5-macos.zip` only)
 
 - Reviewed chapter identity is carried from the list to the engine. A changed input or existing output stops the job; original chapters remain recoverable.
 - Mixed-format chapters are normalized independently and validated against decoded output. A partial book with unreadable tracks requires explicit consent.
 - Undo is recoverable and retains the verified merged copy, rather than deleting it. Older identity-free receipts require manual review.
-- The window authenticates its own local server and does not adopt strangers. Updates are checksum-verified archive handoffs, never automatic replacement.
+- The window authenticates its own local server and does not adopt strangers. Updates are checksum-verified archive handoffs (with quarantine intact), never automatic replacement, and never downgrade a bundled install to a lightweight archive.
 - Late folder scans and failed status requests cannot silently substitute another book. Long errors preserve reachable recovery controls.
 
-Local regression and package verification are documented in the project QA handoff. Native Intel, physical input and signed/notarized public-release gates remain open.
+### Distribution, External Dependencies & Signing Notice
+
+- **Lightweight-only asset contract:** Matching `v1.5.4`, this release distributes **`Bookbind-1.5.5-macos.zip`** + **`SHA256SUMS.txt`** only (universal `arm64` + `x86_64` Swift window shell plus Python source/UI assets, with zero bundled FFmpeg/Python binaries).
+- **External local dependencies required:** `python3`, `mutagen`, `ffmpeg`, and `ffprobe` on `PATH` (for example via Homebrew `brew install python3 ffmpeg` and `python3 -m pip install mutagen`).
+- **Signing disclosure:** This archive is an **ad-hoc signed** macOS development build (`Signature=adhoc`, `TeamIdentifier=not set`); it is **not Developer ID–signed and not Apple-notarized**. Do **not** weaken macOS security settings or bypass Gatekeeper. If you prefer a locally built copy, inspect the source repository and run `python3 app.py` or build the native wrapper with `./build/make_window.sh`.
+- **Verification & held gates:** Verified with offline synthetic non-musical tests (`74/74` unit, `11/11` UI state, `7/7` harness, privacy scan `0` hits, and isolated sandboxed foreground visual/AX/lifecycle smoke). Bundled `macos-silicon` and `macos-intel` archives remain **held** pending GPLv3 §6 corresponding-source hosting for static FFmpeg, native Intel hardware verification, and Developer ID notarization. Previous `v1.5.4` remains intact for rollback.
 
 ## 1.5.2 — progress stays live while a bind is running
 
