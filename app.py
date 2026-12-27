@@ -18,6 +18,7 @@ import select
 import shutil
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -87,17 +88,45 @@ def parse_sha256sums(text, asset_name):
 
 def is_allowed_update_url(url):
     return bool(re.fullmatch(re.escape(_RELEASES) + r"/download/v" + _STABLE
-        + r"/(?:Bookbind-" + _STABLE + r"-macos(?:-(?:silicon|intel))?\.zip|SHA256SUMS\.txt)", str(url)))
+        + r"/(?:Bookbind-" + _STABLE + r"-macos(?:-(?:silicon|intel|universal))?\.zip|SHA256SUMS\.txt)", str(url)))
 
-def select_macos_asset(assets, machine=None, tag=None):
+def is_bundled_install():
+    """True when this copy is a standalone build carrying its own engine and ffmpeg."""
+    if getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS"):
+        return True
+    roots = [HERE, os.path.dirname(HERE)]
+    cur = os.path.abspath(HERE)
+    for _ in range(5):
+        if cur.endswith(".app"):
+            roots.append(os.path.join(cur, "Contents", "Resources"))
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    for root in roots:
+        for name in ("BookbindServer", "ffmpeg"):
+            if os.path.isfile(os.path.join(root, "bin", name)):
+                return True
+    return False
+
+def select_macos_asset(assets, machine=None, tag=None, bundled=None):
     arch = {"arm64":"silicon","aarch64":"silicon","x86_64":"intel","amd64":"intel"}.get((machine or platform.machine()).lower())
     if not arch or not re.fullmatch("v"+_STABLE,str(tag)): return None,None,None
+    if bundled is None: bundled = is_bundled_install()
     base = _RELEASES+"/download/"+tag+"/"
     def exact(name):
         urls = [x.get("browser_download_url") for x in assets if isinstance(x,dict) and x.get("name")==name]
         return urls[0] if urls==[base+name] else None
-    name = f"Bookbind-{tag[1:]}-macos-{arch}.zip"
-    return (name,exact(name),exact("SHA256SUMS.txt")) if exact(name) else (None,None,None)
+    candidates = [f"Bookbind-{tag[1:]}-macos-{arch}.zip", f"Bookbind-{tag[1:]}-macos-universal.zip"]
+    if not bundled:
+        candidates.append(f"Bookbind-{tag[1:]}-macos.zip")
+    sums = exact("SHA256SUMS.txt")
+    for name in candidates:
+        url = exact(name)
+        if url:
+            return (name, url, sums)
+    return None, None, None
 
 def _release_fetch(url, limit, sink=None, method="GET"):
     """Permit only owner metadata or a pinned download start, and bounded trusted redirects."""
@@ -137,8 +166,10 @@ def check_self_update():
             url=_release_fetch(_RELEASES+"/latest",0,method="HEAD")
             if not re.fullmatch(re.escape(_RELEASES)+"/tag/v"+_STABLE,url): raise ValueError("Unknown release.")
             tag=url.rsplit("/",1)[1]
-            data={"tag_name":tag,"assets":[{"name":n,"browser_download_url":_RELEASES+"/download/"+tag+"/"+n}
-                for n in ("SHA256SUMS.txt",f"Bookbind-{tag[1:]}-macos-silicon.zip",f"Bookbind-{tag[1:]}-macos-intel.zip")]}
+            fallback_names = ["SHA256SUMS.txt", f"Bookbind-{tag[1:]}-macos-silicon.zip", f"Bookbind-{tag[1:]}-macos-intel.zip", f"Bookbind-{tag[1:]}-macos-universal.zip"]
+            if not is_bundled_install():
+                fallback_names.append(f"Bookbind-{tag[1:]}-macos.zip")
+            data={"tag_name":tag,"assets":[{"name":n,"browser_download_url":_RELEASES+"/download/"+tag+"/"+n} for n in fallback_names]}
         tag=data.get("tag_name","")
         if data.get("draft") or data.get("prerelease") or not re.fullmatch("v"+_STABLE,tag): raise ValueError("No stable release.")
         base.update(latestVersion=tag[1:], releaseUrl=_RELEASES+"/tag/"+tag)
