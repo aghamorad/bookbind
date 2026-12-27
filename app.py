@@ -8,6 +8,7 @@ verification, and can be restored with one click. Run with:  python3 app.py
 """
 import hashlib
 import json
+import math
 import os
 import platform
 import plistlib
@@ -534,16 +535,22 @@ def build_plan(folder, author, title, year, narrator, cover_path, order_method="
     chapter_list, cur = [], 0.0
     # Inspect eligible AAC stream parameters and chapter metadata together.
     # Retain only the first stream shape, not a second list of all chapters.
-    lossless = exts <= AAC_EXT and len(params) == 1
+    inspect_aac = exts <= AAC_EXT and len(params) == 1
+    lossless = inspect_aac
     first_shape = None
     for f in ordered:
         d = durs.get(os.path.abspath(f), 0.0)
         typed = titles.get(os.path.abspath(f))
-        if lossless:
-            shape, subs = aac_plan_metadata(f, chapters=not typed)
+        if inspect_aac:
+            shape, subs, presentation = aac_plan_metadata(f, chapters=not typed)
+            if presentation is not None:
+                # The MP4 edit list trims encoder priming/padding. Chapters and
+                # seeks follow its presentation timeline, not padded frame count.
+                total += presentation - d
+                d = presentation
             if first_shape is None:
                 first_shape = shape
-            lossless = shape.get("codec_name") == "aac" and shape == first_shape
+            lossless = lossless and shape.get("codec_name") == "aac" and shape == first_shape
         else:
             subs = [] if typed else source_chapters(f)
         if subs:
@@ -612,7 +619,8 @@ def default_label(fp):
 
 def aac_plan_metadata(fp, chapters):
     """Read the actual stream shape and, when needed, chapter tags in one child."""
-    fields = "stream=codec_name,profile,sample_rate,channels,channel_layout,extradata_hash"
+    fields = ("stream=codec_name,profile,sample_rate,channels,channel_layout,"
+              "extradata_hash,start_time,duration:format=start_time,duration")
     if chapters:
         fields += ":chapter=start_time,end_time:chapter_tags=title"
     result = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0",
@@ -620,10 +628,27 @@ def aac_plan_metadata(fp, chapters):
                              "-of", "json", fp], capture_output=True)
     if result.returncode:
         # Never copy an unproven stream, or lose chapters because a combined read failed.
-        return {}, source_chapters(fp) if chapters else []
+        return {}, source_chapters(fp) if chapters else [], None
     data = json.loads(result.stdout or b"{}")
     streams = data.get("streams", [])
-    return (streams[0] if streams else {}), _chapter_rows(data.get("chapters", []))
+    stream = streams[0] if streams else {}
+    container = data.get("format") or {}
+    # Only use a known, zero-origin AAC/MP4 presentation with matching container
+    # and audio duration. Raw ADTS, unknown values and unrelated video tails
+    # retain the previous conservative duration. Timing is not codec identity.
+    start = stream.pop("start_time", None)
+    duration = stream.pop("duration", None)
+    presentation = None
+    if stream.get("codec_name") == "aac" and os.path.splitext(fp)[1].lower() in {".m4a", ".m4b"}:
+        try:
+            seconds = float(duration)
+            if (float(start) == float(container["start_time"]) == 0
+                    and math.isfinite(seconds) and seconds > 0
+                    and seconds == float(container["duration"])):
+                presentation = seconds
+        except (KeyError, TypeError, ValueError):
+            pass
+    return stream, _chapter_rows(data.get("chapters", [])), presentation
 
 
 def source_chapters(fp):
